@@ -305,6 +305,8 @@ impl Explorer {
                     error = e
                 )
                 .into_owned())));
+            } else {
+                super::toolbox::record(&dir, &typed);
             }
         });
         cx.notify();
@@ -329,6 +331,8 @@ impl Explorer {
                     error = e
                 )
                 .into_owned())));
+            } else {
+                super::toolbox::record(&dir, &command);
             }
         });
         cx.notify();

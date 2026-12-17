@@ -62,6 +62,7 @@ pub(crate) mod ops;
 mod paste_data;
 mod path_bar;
 mod path_edit;
+mod toolbox;
 pub(crate) mod photos;
 mod preview;
 mod refresh_flash;

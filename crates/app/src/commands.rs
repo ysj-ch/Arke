@@ -141,6 +141,8 @@ pub(crate) static COMMANDS: &[Command] = &[
         [],
         crate::workspace::OpenTerminal
     ),
+    command!(files "local_tools", WORKSPACE, ["ctrl-shift-j"], crate::workspace::LocalTools),
+    command!(files "directory_commands", WORKSPACE, ["ctrl-shift-h"], crate::workspace::DirectoryCommands),
     command!(
         "new_window",
         WORKSPACE,

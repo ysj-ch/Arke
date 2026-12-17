@@ -30,6 +30,10 @@ pub struct Policy {
     pub warm: bool,
     /// Administrator application integration.
     pub admin: bool,
+    /// Optional out-of-process tools, enabled in the installer.
+    pub tools: bool,
+    /// Only record successful address bar launches after explicit opt-in.
+    pub command_history: bool,
     mapped: Option<fn(&Path) -> bool>,
     networks: Vec<(IpAddr, u8)>,
     drives: Vec<char>,
@@ -100,6 +104,9 @@ impl Policy {
             api: get("api") == "1",
             warm: mode == Mode::Manual && get("warm") == "1",
             admin: get("admin") == "1",
+            tools: !get("tools").is_empty(),
+            command_history: get("history") == "1"
+                && get("tools").split(',').any(|t| t == "commands"),
         }
     }
     fn allows(&self, host: &str) -> bool {
@@ -162,6 +169,10 @@ mod tests {
             )
         };
         let p = make("intranet");
+        assert!(!p.tools && !p.command_history);
+        assert!(!Policy::parse("history=1\ntools=search", "manual", vec![]).command_history);
+        let enabled = Policy::parse("history=1\ntools=search,commands", "manual", vec![]);
+        assert!(enabled.tools && enabled.command_history);
         for h in ["10.1.1.1", "fd00::1", "100.65.1.1"] {
             assert!(p.allows(h));
         }

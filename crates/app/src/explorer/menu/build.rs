@@ -330,6 +330,15 @@ impl Explorer {
         if row.is_some_and(|row| row.toggles_folded()) && self.pane.pair_toggles {
             add_rows(&mut entries, self.dual_toggle_items());
         }
+        if !on_server && arke_core::network_policy::active().is_some_and(|p| p.tools) {
+            add_rows(
+                &mut entries,
+                vec![
+                    MenuEntry::Separator,
+                    item(t!("cmd.local_tools"), None, MenuCommand::Toolbox),
+                ],
+            );
+        }
         let mut menu = ContextMenu::new(position, entries, cx.focus_handle(), targets);
         // Shift held, as File Explorer: the Windows menu includes commands registered to show
         // only then (#272).

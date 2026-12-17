@@ -131,6 +131,12 @@ impl Render for Workspace {
                 let view = this.active_view().clone();
                 view.update(cx, |e, _| e.open_terminal(&[]));
             }))
+            .on_action(cx.listener(|this, _: &super::LocalTools, _, cx| {
+                this.active_view().read(cx).tools_for_selection(false);
+            }))
+            .on_action(cx.listener(|this, _: &super::DirectoryCommands, _, cx| {
+                this.active_view().read(cx).tools_for_selection(true);
+            }))
             .on_action(cx.listener(Self::new_window))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::edit_layout))

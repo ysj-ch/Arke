@@ -163,7 +163,7 @@ pub(crate) fn run() {
 fn make(kind: Kind, path: &Path, max_side: u32) -> Result<Thumbnail, String> {
     match kind {
         #[cfg(windows)]
-        Kind::StatusIcon => arke_platform::windows::dragimage::status_icon(path, max_side)
+        Kind::StatusIcon => crate::platform::sys::status_icon(path, max_side)
             .ok_or_else(|| "no shell icon".to_owned()),
         Kind::Video => crate::platform::sys::make_video_thumbnail(path, max_side),
         Kind::Pdf => crate::platform::sys::render_pdf_page(path, 0, (max_side, max_side))

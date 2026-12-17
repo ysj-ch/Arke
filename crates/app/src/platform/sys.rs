@@ -349,6 +349,11 @@ pub(crate) use super::windows::process::{
 #[cfg(all(windows, test))]
 pub(crate) use super::windows::process::{in_helper_job, process_alive};
 
+#[cfg(windows)]
+pub(crate) use arke_platform::windows::dragimage::{has_tortoise, status_icon};
+#[cfg(all(windows, test))]
+pub(crate) use arke_platform::windows::shell_new::types as registered_new_types;
+
 // Thumbnails made in this process (`thumb_host.rs` runs these in its helper process): a video's,
 // as the system's file manager shows it, and a PDF page. Test builds fake what the host makes.
 #[cfg(all(windows, not(test)))]

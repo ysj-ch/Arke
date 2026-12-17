@@ -570,15 +570,22 @@ fn chinese_file_names_sort_without_panic(cx: &mut TestAppContext) {
     );
     let (view, cx) = setup(cx, fs, Arc::default(), r"C:\zh");
     wait_until(cx, &view, "load", loaded(r"C:\zh"));
-    assert_eq!(
-        view.update(cx, |v, _| names(v)),
-        [
-            "專案",
-            "報告_2.docx",
-            "報告_10.docx",
-            "報表_10.xlsx",
-            "照片.png"
-        ]
+    // Chinese names have different orders under different Windows locales.
+    let mut expected = [
+        "專案",
+        "報告_2.docx",
+        "報告_10.docx",
+        "報表_10.xlsx",
+        "照片.png",
+    ];
+    if arke_core::collate::available() {
+        expected[1..].sort_by_key(|name| file(name, 1).collation().to_vec());
+    }
+    let actual = view.update(cx, |v, _| names(v));
+    assert_eq!(actual, expected);
+    assert!(
+        actual.iter().position(|n| n == "報告_2.docx")
+            < actual.iter().position(|n| n == "報告_10.docx")
     );
 }
 

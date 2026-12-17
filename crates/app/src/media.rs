@@ -329,7 +329,7 @@ pub(crate) fn start_icon_probe(
         .name("icon-probe".into())
         .spawn(move || {
             #[cfg(windows)]
-            if arke_platform::windows::dragimage::has_tortoise() {
+            if crate::platform::sys::has_tortoise() {
                 OVERLAYS.store(true, std::sync::atomic::Ordering::Relaxed);
                 changed();
             }

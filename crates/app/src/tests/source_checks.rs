@@ -1083,6 +1083,10 @@ const SHARED_STATE: &[(&str, &str)] = &[
         "icon lookup cache; an answer calls the probe's `changed`, which redraws",
     ),
     (
+        "media.rs OVERLAYS",
+        "one-time shell capability flag, the probe requests a redraw on discovery",
+    ),
+    (
         "media.rs PROBE",
         "the icon probe thread's queue; never drawn",
     ),
@@ -1386,6 +1390,10 @@ const SHARED_STATE: &[(&str, &str)] = &[
     (
         "thumb_host.rs PDF_STATES",
         "thumbnail helper process handles; never drawn",
+    ),
+    (
+        "thumb_host.rs ICONS",
+        "isolated status icon process handle, never drawn",
     ),
     (
         "thumb_host.rs STATE",

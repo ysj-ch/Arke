@@ -2,7 +2,7 @@
 #[test]
 #[ignore = "requires Microsoft Office registrations and a Windows desktop"]
 fn local_office_and_icon_probe() {
-    let types = arke_platform::windows::shell_new::types();
+    let types = crate::platform::sys::registered_new_types();
     for ext in [".docx", ".xlsx", ".pptx"] {
         let found = types
             .types
@@ -12,5 +12,5 @@ fn local_office_and_icon_probe() {
         assert!(found);
     }
     let exe = std::env::current_exe().unwrap();
-    assert!(arke_platform::windows::dragimage::status_icon(&exe, 32).is_some());
+    assert!(crate::platform::sys::status_icon(&exe, 32).is_some());
 }

@@ -13,7 +13,7 @@ args=p.parse_args()
 maximum=MODES.index(args.network_max)
 default=MODES.index(args.network_default or args.network_max)
 if default>maximum:p.error('network default exceeds package maximum')
-version='0.13.2-ysj.1'
+version='0.13.2-ysj.2'
 dest=Path('target/distribution')
 dest.mkdir(exist_ok=True,parents=True)
 result=Path('dist/ysj')
@@ -21,8 +21,11 @@ result.mkdir(exist_ok=True,parents=True)
 app=Path('target/release/arke.exe')
 def digest(path):return hashlib.sha256(path.read_bytes()).hexdigest().upper()
 def run(*args,**kwargs):return subprocess.run(args,check=True,**kwargs)
+if args.reuse and not Path('.git').exists():
+    p.error('A git checkout is required for --reuse. Rebuild a source archive without this option.')
 if not args.reuse and not args.compile_ui:
-    env=dict(os.environ,ARKE_NETWORK_MAX=args.network_max,ARKE_RELEASES_REPO='',ARKE_VERSION=version)
+    revision=run('git','rev-parse','--short=8','HEAD',capture_output=True,text=True).stdout.strip() if Path('.git').exists() else 'source'
+    env=dict(os.environ,ARKE_NETWORK_MAX=args.network_max,ARKE_COMMIT=revision,ARKE_RELEASES_REPO='',ARKE_VERSION=version)
     run(Path.home()/'.cargo/bin/cargo.exe','build','--locked','--release','--bin','arke','-j','6',env=env)
 if not args.compile_ui:
     status=run(app,'--network-status',capture_output=True,text=True,timeout=15).stdout
@@ -35,8 +38,12 @@ if not args.compile_ui:
 csc=Path(os.environ['WINDIR'])/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 build=dest/'Build.cs'
 build.write_text('static class Build { public const int Max=%d,Default=%d; public const string Version="%s",Sha="%s"; }'%(maximum,default,version,digest(app) if not args.compile_ui else 'test'),encoding='utf8')
+helper=dest/'ArkeTools.exe'
+catalog=Path('distribution/Catalog.cs')
+run(csc,'/nologo','/utf8output','/target:winexe','/platform:x64','/optimize+','/codepage:65001','/r:System.Security.dll','/out:'+str(helper),catalog,build,*sorted(Path('distribution/toolbox').glob('*.cs')))
+build.write_text(build.read_text('utf8')+'\nstatic class ToolsBuild { public const string Sha="'+digest(helper)+'"; }',encoding='utf8')
 def compile_cs(out,*flags):
-    run(csc,'/nologo','/target:winexe','/platform:x64','/optimize+','/codepage:65001','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll','/r:Microsoft.CSharp.dll','/out:'+str(out),*flags,Path('distribution/Guard.cs'),Path('distribution/Settings.cs'),build)
+    run(csc,'/nologo','/utf8output','/target:winexe','/platform:x64','/optimize+','/codepage:65001','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll','/r:Microsoft.CSharp.dll','/out:'+str(out),*flags,Path('distribution/Guard.cs'),Path('distribution/Settings.cs'),catalog,build)
 tools=dest/'ArkeSettings.exe'
 compile_cs(tools)
 if args.compile_ui:
@@ -44,7 +51,7 @@ if args.compile_ui:
     raise SystemExit()
 payload=dest/'payload.zip'
 with zipfile.ZipFile(payload,'w',zipfile.ZIP_DEFLATED,compresslevel=6) as z:
-    for path in [app,tools,Path('LICENSE'),Path('NOTICE'),Path('distribution/README.zh-CN.md'),Path('distribution/Firewall.ps1')]:
+    for path in [app,tools,helper,Path('LICENSE'),Path('NOTICE'),Path('distribution/README.zh-CN.md'),Path('distribution/Firewall.ps1')]:
         z.write(path,path.name)
 suffix=args.network_max if maximum==default else args.network_max+'-default-'+MODES[default]
 setup=result/f'Arke-{version}-x64-{suffix}-setup.exe'

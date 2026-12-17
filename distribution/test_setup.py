@@ -12,8 +12,8 @@ def change(old,new):
     src=src.replace(old,new)
 change('Environment.GetFolderPath(Environment.SpecialFolder.Programs)','Programs')
 change('Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)','Programs')
-start=src.index('            using(var key=Registry.CurrentUser.')
-end=src.index('        }catch{',start)
+start=src.index('                using(var key=Registry.CurrentUser.')
+end=src.index('            }catch{',start)
 src=src[:start]+'''            if(File.Exists(Path.Combine(Programs,"fail.test")))throw new IOException("Test error");
 '''+src[end:]
 change('Registry.CurrentUser.DeleteSubKey(UninstallKey,false);','')
@@ -22,14 +22,48 @@ change('MessageBox.Show("已卸载。恢复工具、历史备份和用户配置�
 change('f.ShowDialog();','''
     f.CreateControl();
     Require(modes.SelectedIndex==Build.Default && modes.Items.Count==Build.Max+1,"initial policy");
+    if(upgrading) {
+        Require(keep.Checked && !folders.Enabled && !keys.Enabled && history && features=="disk,commands","preserve upgrades");
+        keep.Checked=false;
+        Require(folders.Enabled && !keys.Enabled,"change association");
+        keep.Checked=true;
+    }else Require(!history && Catalog.Enabled(features).Count==8,"safe defaults");
+    if(Build.Max==2 && setup){
+        f.StartPosition=FormStartPosition.Manual;f.Location=new Point(-5000,-5000);f.ShowInTaskbar=false;f.Show();Application.DoEvents();
+        string images=Path.Combine(Environment.CurrentDirectory,"target","distribution","test-images");Directory.CreateDirectory(images);
+        using(var bmp=new Bitmap(f.Width,f.Height)){
+            f.DrawToBitmap(bmp,new Rectangle(Point.Empty,f.Size));bmp.Save(Path.Combine(images,upgrading?"upgrade.png":"setup.png"));
+        }
+        if(!upgrading){
+            var timer=new System.Windows.Forms.Timer{Interval=100};
+            timer.Tick+=(s,e)=>{
+                if(Application.OpenForms.Count<2)return;
+                timer.Stop();
+                var box=Application.OpenForms.Cast<Form>().Single(x=>x!=f);
+                using(var bmp=new Bitmap(box.Width,box.Height)){
+                    box.DrawToBitmap(bmp,new Rectangle(Point.Empty,box.Size));bmp.Save(Path.Combine(images,"components.png"));
+                }
+                var list=box.Controls.OfType<CheckedListBox>().Single();
+                var record=box.Controls.OfType<CheckBox>().Single();
+                record.Checked=true;list.SetItemChecked(7,false);
+                if(record.Checked||record.Enabled){box.DialogResult=DialogResult.Cancel;return;}
+                list.SetItemChecked(7,true);record.Checked=true;list.SetItemChecked(9,true);
+                box.DialogResult=DialogResult.OK;
+            };
+            timer.Start();choose.PerformClick();timer.Dispose();
+            Require(history && Catalog.Enabled(features).Contains("ssh"),"interactive tools");
+        }
+        f.Hide();
+    }
     Require(!folders.Checked && !keys.Checked && !keys.Enabled && !warm.Checked,"opt-in");
     for(int i=0;i<=Build.Max;i++){
         modes.SelectedIndex=i;
         Require(ranges.Enabled==(i==1) && warm.Enabled==(i==2),"mode controls");
     }
+    keep.Checked=false;
     folders.Checked=true;
     Require(keys.Enabled,"Win+E");
-    if(Build.Max<2){
+    if(modes.Items.Count<3){
         bool refused=false;
         try{ Options(Build.Max+1,Defaults,false,false,false); }catch(ArgumentException){refused=true;}
         Require(refused,"package cap");
@@ -37,7 +71,10 @@ change('f.ShowDialog();','''
 ''')
 change('            return Show(true);','''
     Show(true); Show(false);
-    Install(Options(Build.Default,Defaults,true,false,false),"folders",true);
+    Install(Options(Build.Default,Defaults,true,false,false)+Catalog.Options("commands,disk",true),"folders",true);
+    Show(true);
+    Require(Read("tools","")=="disk,commands" && Read("history","")=="1","tool options");
+    Require(Hash(Path.Combine(App,"ArkeTools.exe"))==ToolsBuild.Sha,"helper integrity");
     Require(File.ReadAllText(Path.Combine(App,"integration.once"))=="folders","takeover");
     Require(File.Exists(Entry) && File.Exists(DesktopLink) && File.Exists(Preferences) && File.Exists(RestoreLink),"shortcuts");
     string before=File.ReadAllText(Config);
@@ -47,7 +84,7 @@ change('            return Show(true);','''
     Require(failed && File.ReadAllText(Config)==before && File.ReadAllText(Path.Combine(App,"integration.once"))=="folders","rollback");
     Require(Hash(Exe)==Build.Sha && Hash(Backup)==Build.Sha,"payload restore");
     Remove();
-    Require(!File.Exists(Entry) && !File.Exists(DesktopLink) && !File.Exists(Exe) && !File.Exists(Guard) && File.Exists(Path.Combine(Programs,"restore.test")),"uninstall");
+    Require(!File.Exists(Entry) && !File.Exists(DesktopLink) && !File.Exists(Exe) && !File.Exists(Guard) && !File.Exists(Path.Combine(App,"ArkeTools.exe")) && File.Exists(Path.Combine(Programs,"restore.test")),"uninstall");
     return 0;''')
 change('bool silent=args.Length>0 && (args[0]=="--verify" || args[0]=="--install");','bool silent=true;')
 assert 'Registry.CurrentUser' not in src
@@ -61,7 +98,7 @@ with tempfile.TemporaryDirectory(dir='target') as tmp:
         text=Path('target/distribution/Build.cs').read_text('utf8')
         build.write_text(re.sub(r'Max=\d,Default=\d',f'Max={mode},Default={mode}',text),encoding='utf8')
         exe=d/'Wizard.exe'
-        subprocess.run([csc,'/nologo','/target:winexe','/platform:x64','/codepage:65001','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll','/r:Microsoft.CSharp.dll','/out:'+str(exe),'/define:TEST_GUARD;SETUP','/resource:target\\distribution\\payload.zip,payload',Path('distribution/Guard.cs'),test,build],check=True)
+        subprocess.run([csc,'/nologo','/utf8output','/target:winexe','/platform:x64','/codepage:65001','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll','/r:Microsoft.CSharp.dll','/out:'+str(exe),'/define:TEST_GUARD;SETUP','/resource:target\\distribution\\payload.zip,payload',Path('distribution/Guard.cs'),Path('distribution/Catalog.cs'),test,build],check=True)
         (d/'fail.test').unlink(missing_ok=True)
         result=subprocess.run([exe],capture_output=True,timeout=80)
         if result.returncode:

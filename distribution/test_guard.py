@@ -2,7 +2,7 @@
 from pathlib import Path
 import tempfile,subprocess,time,os
 def compile_cs(out,*flags):
-    subprocess.run([csc,'/nologo','/target:winexe','/platform:x64','/codepage:65001','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll','/r:Microsoft.CSharp.dll','/out:'+str(out),*flags,Path('distribution/Guard.cs'),Path('distribution/Settings.cs'),Path('target/distribution/Build.cs')],check=True)
+    subprocess.run([csc,'/nologo','/target:winexe','/platform:x64','/codepage:65001','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll','/r:Microsoft.CSharp.dll','/out:'+str(out),*flags,Path('distribution/Guard.cs'),Path('distribution/Catalog.cs'),Path('distribution/Settings.cs'),Path('target/distribution/Build.cs')],check=True)
 csc=Path(os.environ["WINDIR"])/"Microsoft.NET/Framework64/v4.0.30319/csc.exe"
 with tempfile.TemporaryDirectory(dir='target') as tmp:
     base=Path(tmp).resolve()

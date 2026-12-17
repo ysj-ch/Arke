@@ -9,6 +9,8 @@ New-Item -Path (Join-Path $root 'data') -ItemType Directory | Out-Null
 $app=Join-Path $root 'arke.exe'
 $cfg=Join-Path $root 'network.ini'
 $original=Get-Content -LiteralPath $cfg -Raw
+$toolPath=Join-Path $root 'ArkeTools.exe'
+if(!(Test-Path -LiteralPath $toolPath) -or $original -notmatch 'tools=search,' -or $original -notmatch 'history=0'){throw 'Unexpected toolbox defaults'}
 foreach($test in @('offline','intranet','manual')){
     $setting=$original.Replace("mode=manual","mode=$test")
     if($test -eq 'offline'){$setting=$setting.Replace('api=1','api=0')}
@@ -27,10 +29,19 @@ foreach($test in @('offline','intranet','manual')){
         $cli.StandardInput.Close()
         $state=$cli.StandardOutput.ReadToEnd() | ConvertFrom-Json
         if(!$cli.WaitForExit(8000) -or $null -eq $state -or ($test -eq 'offline' -and $state.error.message -ne 'Local API disabled') -or ($test -ne 'offline' -and 'windows' -notin $state.PSObject.Properties.Name)){throw "API policy mismatch: $test"}
+        if($test -ne 'offline'){
+            $probe=[Diagnostics.Process]::Start($psi)
+            $probe.StandardInput.WriteLine('{"v":1,"cmd":"commands"}')
+            $probe.StandardInput.Close()
+            $commands=($probe.StandardOutput.ReadToEnd() | ConvertFrom-Json).commands.id
+            if(!$probe.WaitForExit(8000) -or 'refresh' -notin $commands -or 'directory_commands' -in $commands -or 'local_tools' -in $commands){throw 'Unsafe or missing command list'}
+        }
+        $helpers=@(Get-Process -Name ArkeTools -ErrorAction SilentlyContinue | Where-Object Path -eq $toolPath)
+        if($helpers.Count -gt 0){throw 'Tools started before use'}
         $workers=@(Get-Process -Name ArkeShell -ErrorAction SilentlyContinue | Where-Object Path -eq (Join-Path $root 'ArkeShell.exe'))
         $tcp=@(Get-NetTCPConnection | Where-Object OwningProcess -eq $p.Id)
         $udp=@(Get-NetUDPEndpoint | Where-Object OwningProcess -eq $p.Id)
-        [pscustomobject]@{Mode=$test;API=('windows' -in $state.PSObject.Properties.Name);MenuPreloads=$workers.Count;TCP=$tcp.Count;UDP=$udp.Count}
+        [pscustomobject]@{Mode=$test;API=('windows' -in $state.PSObject.Properties.Name);MenuPreloads=$workers.Count;ToolPreloads=$helpers.Count;TCP=$tcp.Count;UDP=$udp.Count}
         if($workers.Count -gt 0){throw "Unexpected menu host startup"}
     } finally {
         $stop=Start-Process -FilePath $app -ArgumentList '--quit' -WindowStyle Hidden -PassThru

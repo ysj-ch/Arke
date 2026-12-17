@@ -1,0 +1,71 @@
+"""Run the installer, settings forms and rollback path against a disposable user profile.
+Keep shell registration, Explorer launch and the uninstall registry entry out of the test.
+Run after distribution/build.py, which produces the embedded zip and Build.cs.
+"""
+from pathlib import Path
+import tempfile,subprocess,os
+csc=Path(os.environ['WINDIR'])/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+src=Path('distribution/Settings.cs').read_text('utf8')
+def change(old,new):
+    global src
+    assert src.count(old)==1,old
+    src=src.replace(old,new)
+change('Environment.GetFolderPath(Environment.SpecialFolder.Programs)','Programs')
+change('Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)','Programs')
+start=src.index('            using(var key=Registry.CurrentUser.')
+end=src.index('        }catch{',start)
+src=src[:start]+'''            if(File.Exists(Path.Combine(Programs,"fail.test")))throw new IOException("Test error");
+'''+src[end:]
+change('Registry.CurrentUser.DeleteSubKey(UninstallKey,false);','')
+change('if(MessageBox.Show("恢复文件夹关联并卸载 Arke (YSJ)？个人设置和备份将保留。","Arke",MessageBoxButtons.YesNo)!=DialogResult.Yes)return;','')
+change('MessageBox.Show("已卸载。恢复工具、历史备份和用户配置已保留。");','')
+change('f.ShowDialog();','''
+    f.CreateControl();
+    Require(modes.SelectedIndex==Build.Default && modes.Items.Count==Build.Max+1,"initial policy");
+    Require(!folders.Checked && !keys.Checked && !keys.Enabled && !warm.Checked,"opt-in");
+    for(int i=0;i<=Build.Max;i++){
+        modes.SelectedIndex=i;
+        Require(ranges.Enabled==(i==1) && warm.Enabled==(i==2),"mode controls");
+    }
+    folders.Checked=true;
+    Require(keys.Enabled,"Win+E");
+    if(Build.Max<2){
+        bool refused=false;
+        try{ Options(Build.Max+1,Defaults,false,false,false); }catch(ArgumentException){refused=true;}
+        Require(refused,"package cap");
+    }
+''')
+change('            return Show(true);','''
+    Show(true); Show(false);
+    Install(Options(Build.Default,Defaults,true,false,false),"folders",true);
+    Require(File.ReadAllText(Path.Combine(App,"integration.once"))=="folders","takeover");
+    Require(File.Exists(Entry) && File.Exists(DesktopLink) && File.Exists(Preferences) && File.Exists(RestoreLink),"shortcuts");
+    string before=File.ReadAllText(Config);
+    File.WriteAllText(Path.Combine(Programs,"fail.test"),"");
+    bool failed=false;
+    try {Install(Options(0,Defaults,false,false,false),"off",true);}catch(IOException){failed=true;}
+    Require(failed && File.ReadAllText(Config)==before && File.ReadAllText(Path.Combine(App,"integration.once"))=="folders","rollback");
+    Require(Hash(Exe)==Build.Sha && Hash(Backup)==Build.Sha,"payload restore");
+    Remove();
+    Require(!File.Exists(Entry) && !File.Exists(DesktopLink) && !File.Exists(Exe) && !File.Exists(Guard) && File.Exists(Path.Combine(Programs,"restore.test")),"uninstall");
+    return 0;''')
+change('bool silent=args.Length>0 && (args[0]=="--verify" || args[0]=="--install");','bool silent=true;')
+assert 'Registry.CurrentUser' not in src
+with tempfile.TemporaryDirectory(dir='target') as tmp:
+    d=Path(tmp).resolve()
+    test=d/'UiTest.cs'
+    test.write_text(src,encoding='utf8')
+    for mode in range(3):
+        build=d/'Build.cs'
+        import re
+        text=Path('target/distribution/Build.cs').read_text('utf8')
+        build.write_text(re.sub(r'Max=\d,Default=\d',f'Max={mode},Default={mode}',text),encoding='utf8')
+        exe=d/'Wizard.exe'
+        subprocess.run([csc,'/nologo','/target:winexe','/platform:x64','/codepage:65001','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll','/r:Microsoft.CSharp.dll','/out:'+str(exe),'/define:TEST_GUARD;SETUP','/resource:target\\distribution\\payload.zip,payload',Path('distribution/Guard.cs'),test,build],check=True)
+        (d/'fail.test').unlink(missing_ok=True)
+        result=subprocess.run([exe],capture_output=True,timeout=80)
+        if result.returncode:
+            print(result.stderr)
+            print((d/'Arke-YSJ-Recovery/recovery.log').read_text('utf8'))
+            raise SystemExit(1)
+        print('Mode',mode,'UI, settings, shortcuts, install, rollback and uninstall OK',flush=True)

@@ -1,0 +1,241 @@
+using System;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Diagnostics;
+using System.Windows.Forms;
+using Microsoft.Win32;
+using System.Collections.Generic;
+using System.Reflection;
+using System.Text;
+using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Threading;
+
+internal static partial class ArkeDistribution {
+    const string UninstallKey=@"Software\Microsoft\Windows\CurrentVersion\Uninstall\Arke-YSJ";
+    static string Menu(string name){return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs),name+".lnk");}
+    static string SettingsExe=Path.Combine(App,"ArkeSettings.exe");
+    static string Tools=Path.Combine(Rescue,"Recovery.exe");
+    static string DirectoryName(string path){return Path.GetDirectoryName(path);}
+    static string DesktopLink=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),"Arke (YSJ).lnk");
+    static string Entry=Menu("Arke (YSJ)");
+    static string Preferences=Menu("Arke 网络与隐私");
+    static string RestoreLink=Menu("Arke 恢复资源管理器");
+    static string Read(string key,string fallback){
+        if(File.Exists(Config))foreach(var s in File.ReadAllLines(Config))if(s.StartsWith(key+"=",StringComparison.Ordinal)) return s.Substring(key.Length+1);
+        return fallback;
+    }
+    static string Hash(string path){
+        using(var sha=SHA256.Create())using(var stream=File.OpenRead(path))return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-","");
+    }
+    static void Shortcut(string file,string target,string args){
+        dynamic ws=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+        dynamic sc=ws.CreateShortcut(file);
+        sc.TargetPath=target;sc.Arguments=args;sc.WorkingDirectory=DirectoryName(target);
+        sc.IconLocation=(target==Tools?Backup:Exe)+",0";sc.Save();
+    }
+    static string Options(int mode,string trusted,bool api,bool warm,bool admin){
+        if(mode<0 || mode>Build.Max)throw new ArgumentException("此安装包不允许该模式");
+        if(trusted.Length>1024 || trusted.Contains("\r")||trusted.Contains("\n")||!trusted.Split(',').All(ValidNetwork))throw new ArgumentException("请输入以逗号分隔的 CIDR 网段，如 192.168.1.0/24");
+        return "mode="+Modes[mode]+"\ntrusted="+trusted+"\napi="+(api?"1":"0")+"\nwarm="+(warm&&mode==2?"1":"0")+"\nadmin="+(admin?"1":"0")+"\n";
+    }
+    static void Extract(string dest) {
+        Directory.CreateDirectory(dest);
+        using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("payload"))
+        using(var zip=new ZipArchive(stream,ZipArchiveMode.Read)){
+            foreach(string name in new[]{"arke.exe","ArkeSettings.exe","LICENSE","NOTICE","README.zh-CN.md","Firewall.ps1"}){
+                zip.GetEntry(name).ExtractToFile(Path.Combine(dest,name));
+            }
+        }
+        if(Hash(Path.Combine(dest,"arke.exe"))!=Build.Sha)throw new InvalidDataException("应用校验失败");
+        File.Copy(Path.Combine(dest,"arke.exe"),Path.Combine(dest,"ArkeShell.exe"));
+    }
+    static void Install(string policy,string integration,bool desktop) {
+        Directory.CreateDirectory(Programs);
+        foreach(var dir in new[]{App,Rescue})if(Directory.Exists(dir) && (File.GetAttributes(dir)&FileAttributes.ReparsePoint)!=0)throw new IOException("拒绝写入重解析目录 "+dir);
+        if(File.Exists(Exe) && !File.Exists(Config) && Hash(Exe)!="66588630E2F48A462A73323131F0236DE547F3CAA1BD50D410638692F4FC82FB")throw new IOException("存在无法确认的旧安装，请先检查 "+App);
+        string stage=Path.Combine(Programs,"Arke-YSJ-stage-"+Guid.NewGuid().ToString("N"));
+        Extract(stage);
+        Atomic(Path.Combine(stage,"network.ini"),policy);
+        if(integration!="keep")Atomic(Path.Combine(stage,"integration.once"),integration);
+        if(!WaitFor(Path.Combine(stage,"arke.exe"),"--version",15000))throw new IOException("新版本无法启动，原安装未修改。");
+        StopGracefully();
+        Directory.CreateDirectory(Rescue);
+        string rollback=Path.Combine(Rescue,"backup-"+DateTime.UtcNow.ToString("yyyyMMdd-HHmmss-fff"));
+        Directory.CreateDirectory(rollback);
+        var changed=new List<string>();
+        Action<string,string> replace=(src,to)=>{
+            string old=Path.Combine(rollback,changed.Count.ToString());
+            if(File.Exists(to)) File.Copy(to,old);
+            changed.Add(to);
+            File.Copy(src,to,true);
+        };
+        try{
+            Directory.CreateDirectory(App);
+            foreach(string file in Directory.GetFiles(stage))replace(file,Path.Combine(App,Path.GetFileName(file)));
+            replace(SettingsExe,Guard);replace(SettingsExe,Tools);replace(Exe,Backup);
+            if(Hash(Exe)!=Build.Sha || Hash(Backup)!=Build.Sha || Hash(Path.Combine(App,"ArkeShell.exe"))!=Build.Sha)throw new IOException("安装校验失败");
+            foreach(string lnk in new[]{Entry,Preferences,RestoreLink,desktop?DesktopLink:null}){
+                if(lnk==null)continue;
+                if(File.Exists(lnk))File.Copy(lnk,Path.Combine(rollback,changed.Count.ToString()));
+                changed.Add(lnk);
+            }
+            Shortcut(Entry,Exe,"");Shortcut(Preferences,SettingsExe,"");
+            Shortcut(RestoreLink,Tools,"--restore");
+            if(desktop) Shortcut(DesktopLink,Exe,"");
+            File.WriteAllLines(Path.Combine(rollback,"destinations.txt"),changed);
+            using(var key=Registry.CurrentUser.CreateSubKey(UninstallKey)){
+                key.SetValue("DisplayName","Arke (YSJ)");
+                key.SetValue("DisplayVersion",Build.Version);
+                key.SetValue("DisplayIcon",Exe);
+                key.SetValue("InstallLocation",App);
+                key.SetValue("UninstallString",Quote(Tools)+" --uninstall");
+            }
+        }catch{
+            for(int i=changed.Count-1;i>=0;i--){
+                var old=Path.Combine(rollback,i.ToString());
+                try{if(File.Exists(old))File.Copy(old,changed[i],true);else if(File.Exists(changed[i]))File.Delete(changed[i]);}catch(Exception ex){Log("Rollback: "+ex.Message);}
+            }
+            throw;
+        }finally{
+            foreach(string f in Directory.GetFiles(stage))File.Delete(f);
+            Directory.Delete(stage);
+        }
+    }
+    static void Remove(){
+        if(MessageBox.Show("恢复文件夹关联并卸载 Arke (YSJ)？个人设置和备份将保留。","Arke",MessageBoxButtons.YesNo)!=DialogResult.Yes)return;
+        StopGracefully();
+        if(!Restore())throw new IOException("恢复未完成，保留安装。");
+        dynamic ws=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+        foreach(string link in new[]{Entry,Preferences,RestoreLink,DesktopLink}){
+            if(File.Exists(link) && new[]{Exe,SettingsExe,Tools}.Contains((string)ws.CreateShortcut(link).TargetPath,StringComparer.OrdinalIgnoreCase))File.Delete(link);
+        }
+        foreach(string f in new[]{Guard,Backup,Exe,SettingsExe,Config,Path.Combine(App,"ArkeShell.exe"),Path.Combine(App,"integration.once"),Path.Combine(App,"LICENSE"),Path.Combine(App,"NOTICE"),Path.Combine(App,"README.zh-CN.md"),Path.Combine(App,"Firewall.ps1")}){
+            if(File.Exists(f))File.Delete(f);
+        }
+        Registry.CurrentUser.DeleteSubKey(UninstallKey,false);
+        MessageBox.Show("已卸载。恢复工具、历史备份和用户配置已保留。");
+    }
+    static Label TextAt(Control form,string text,int y,int height,int size,bool bold) {
+        var l=new Label{Text=text,Left=26,Top=y,Width=520,Height=height,Font=new Font("Microsoft YaHei UI",size,bold?FontStyle.Bold:FontStyle.Regular),ForeColor=Color.FromArgb(27,46,70)};
+        form.Controls.Add(l);return l;
+    }
+    static CheckBox Check(Control f,string label,int y,bool value){
+        var c=new CheckBox{Text=label,Left=30,Top=y,Width=515,Height=28,Checked=value};
+        f.Controls.Add(c);return c;
+    }
+    static int Show(bool setup){
+        using(var f=new Form{Text=setup?"安装 Arke (YSJ)":"Arke · 网络与隐私",ClientSize=new Size(576,setup?613:515),StartPosition=FormStartPosition.CenterScreen,Font=new Font("Microsoft YaHei UI",10),BackColor=Color.White,FormBorderStyle=FormBorderStyle.FixedDialog,MaximizeBox=false,MinimizeBox=false,AutoScaleMode=AutoScaleMode.Dpi}){
+            TextAt(f,setup?"安装 Arke":"网络与隐私",20,42,19,true);
+            TextAt(f,"版本 "+Build.Version+"    ·    安装包网络上限为"+Labels[Build.Max],68,28,10,false);
+            var modes=new ComboBox{Left=30,Top=103,Width=510,DropDownStyle=ComboBoxStyle.DropDownList};
+            f.Controls.Add(modes);
+            modes.Items.AddRange(Labels.Take(Build.Max+1).ToArray());
+            int index=Array.IndexOf(Modes,Read("mode",Modes[Build.Default]));
+            modes.SelectedIndex=Math.Min(Build.Max,Math.Max(0,index));
+            var note=TextAt(f,"",144,50,10,false);
+            TextAt(f,"可信网段（CIDR，以英文逗号分隔）",200,25,10,true);
+            var ranges=new TextBox{Text=Read("trusted",Defaults),Left=30,Top=231,Width=510};
+            f.Controls.Add(ranges);
+            var api=Check(f,"允许本机脚本通过 API 查询和操作 Arke",273,Read("api","1")=="1");
+            var warm=Check(f,"启动时预加载第三方右键菜单扩展",304,Read("warm","0")=="1");
+            var admin=Check(f,"允许接管管理员程序的文件夹跳转（另需系统授权）",335,Read("admin","0")=="1");
+            Action refresh=delegate{
+                ranges.Enabled=modes.SelectedIndex==1;
+                warm.Enabled=modes.SelectedIndex==2;
+                note.Text=new[]{"仅处理本地路径。此策略不能隔离系统组件和第三方扩展。","仅允许可信网段内的 IP 地址。请直接输入 IP，映射盘请改用 UNC 路径。","可主动访问 SFTP、WebDAV 和共享目录。关闭自动更新和网络自动索引。"}[modes.SelectedIndex];
+            };
+            modes.SelectedIndexChanged+=(s,e)=>refresh();refresh();
+            var folders=Check(f,"使用 Arke 打开文件夹，启动故障时回退到 Windows",368,false);
+            var keys=Check(f,"同时使用 Arke 打开 Win + E",399,false);
+            var desktop=Check(f,"创建桌面快捷方式",430,false);
+            folders.Visible=keys.Visible=desktop.Visible=setup;
+            keys.Enabled=false;folders.CheckedChanged+=(s,e)=>{keys.Enabled=folders.Checked;if(!keys.Enabled)keys.Checked=false;};
+            TextAt(f,setup?"安装到当前用户目录。之后可在设置 → 集成中切换。":"保存后重启 Arke 生效。请先完成文件传输。",setup?471:375,47,10,false);
+            var save=new Button{Text=setup?"安装并启动":"保存并重启",Left=382,Top=f.ClientSize.Height-67,Width=157,Height=43,BackColor=Color.FromArgb(22,84,165),ForeColor=Color.White,FlatStyle=FlatStyle.Flat};
+            var cancel=new Button{Text="取消",Left=251,Top=save.Top,Width=115,Height=43,DialogResult=DialogResult.Cancel};
+            f.Controls.Add(save);f.Controls.Add(cancel);f.CancelButton=cancel;
+            if(!setup){
+                var logs=new Button{Text="查看本地日志",Left=27,Top=save.Top,Width=146,Height=43};
+                logs.Click+=(s,e)=>{string log=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),@"Arke\arke.log");if(File.Exists(log))Run(Path.Combine(Environment.SystemDirectory,"notepad.exe"),Quote(log));};
+                f.Controls.Add(logs);
+            }
+            save.Click+=(s,e)=>{
+                try{
+                    save.Enabled=false;f.UseWaitCursor=true;f.Refresh();
+                    string data=Options(modes.SelectedIndex,ranges.Text,api.Checked,warm.Checked,admin.Checked);
+                    if(setup) Install(data,folders.Checked?(keys.Checked?"win-e":"folders"):"off",desktop.Checked);
+                    else {StopGracefully();Atomic(Config,data);}
+                    Run(Exe,"");f.Close();
+                }catch(Exception ex){MessageBox.Show(ex.Message,"Arke");}
+                finally{save.Enabled=true;f.UseWaitCursor=false;}
+            };
+            f.ShowDialog();
+        }
+        return 0;
+    }
+
+    static void Require(bool condition,string what){if(!condition)throw new Exception(what);}
+    static void Verify(string dest) {
+        long now=DateTime.UtcNow.Ticks;
+        Require(!Threshold(now,new[]{now,now}),"early restore");
+        Require(Threshold(now,new[]{now,now-1,now-2}),"repeated failures");
+        Require(!Threshold(now,new[]{now,now,now-TimeSpan.TicksPerMinute-1}),"expired failures");
+        Require(!ValidNetwork("example.com/24") && !ValidNetwork("0.0.0.0/0") && Defaults.Split(',').All(ValidNetwork),"CIDR");
+        Require(Quote(@"C:\")== "\"C:\\\\\"","drive root quoting");
+        if(Directory.Exists(dest))throw new IOException("验证目录必须不存在");
+        Extract(dest);
+        var exe=Path.Combine(dest,"arke.exe");
+        Require(Hash(exe)==Hash(Path.Combine(dest,"ArkeShell.exe")),"shell image");
+        var cfg=Path.Combine(dest,"network.ini");
+        for(int m=0;m<=Build.Max;m++){
+            Atomic(cfg,Options(m,Defaults,true,false,false));
+            foreach(string host in new[]{"192.168.1.8","8.8.8.8","example.org"}){
+                var info=new ProcessStartInfo(exe,"--network-status "+host){UseShellExecute=false,RedirectStandardOutput=true,CreateNoWindow=true};
+                using(var p=Process.Start(info)){
+                    Require(p.WaitForExit(12000),"policy timeout");
+                    var actual=p.StandardOutput.ReadToEnd();
+                    bool expected=m==2 || (m==1 && host=="192.168.1.8");
+                    Require(actual.Contains("allowed=Some("+(expected?"true":"false")+")") && actual.Contains("max="+Modes[Build.Max]) && actual.Contains("warm=false"),"policy "+actual);
+                }
+            }
+        }
+        Atomic(cfg,Options(Build.Default,Defaults,true,false,false));
+        File.WriteAllText(Path.Combine(dest,"verified.txt"),"Policy, extraction, checksum, command quoting and recovery thresholds passed.");
+    }
+    [STAThread]
+    static int Main(string[] args) {
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        bool silent=args.Length>0 && (args[0]=="--verify" || args[0]=="--install");
+        try{
+#if SETUP
+            if(args.Length==2 && args[0]=="--verify"){Verify(Path.GetFullPath(args[1]));return 0;}
+            if(args.Length>0 && args[0]=="--install"){
+                int choice=args.Length>1?Array.IndexOf(Modes,args[1]):Build.Default;
+                Install(Options(choice,Defaults,true,false,false),"keep",false);return 0;
+            }
+            return Show(true);
+#else
+            if(Path.GetFileName(Self).Equals("arke.exe",StringComparison.OrdinalIgnoreCase))return Handle(args);
+            if(args.Length==1 && args[0]=="--uninstall"){Remove();return 0;}
+            if(args.Length==1 && args[0]=="--restore"){
+                if(MessageBox.Show("正常退出 Arke 并恢复之前的文件夹打开方式？","Arke",MessageBoxButtons.YesNo)==DialogResult.Yes){
+                    StopGracefully();
+                    if(Directory.Exists(App))Atomic(Path.Combine(App,"integration.once"),"off");
+                    if(!Restore())throw new IOException("未能恢复，请查看本地日志。");
+                    MessageBox.Show("已恢复文件夹关联。");
+                }
+                return 0;
+            }
+            return Show(false);
+#endif
+        }catch(Exception e){
+            Log(e.ToString());
+            if(!silent)MessageBox.Show(e.Message,"Arke",MessageBoxButtons.OK,MessageBoxIcon.Error);
+            else Console.Error.WriteLine(e);
+            return 1;
+        }
+    }
+}

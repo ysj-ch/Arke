@@ -725,7 +725,7 @@ fn slide(v: &Explorer, cx: &App) -> Option<(usize, usize)> {
 }
 
 /// Office files are parsed off the UI thread: slides turn with the page keys, workbooks switch
-/// sheets, documents show their blocks, and protected or old binary files don't pretend.
+/// sheets, documents show their blocks, protected files report an error and old binary files use the shell cover.
 #[gpui::test]
 fn quick_look_previews_office_files(cx: &mut TestAppContext) {
     use arke_core::office::fixtures;
@@ -816,7 +816,7 @@ fn quick_look_previews_office_files(cx: &mut TestAppContext) {
                 .read(cx)
                 .shown()
                 .map(|p| (p.entry.name.as_ref(), &p.body)),
-            Some(("e.doc", PreviewBody::Nothing))
+            Some(("e.doc", PreviewBody::Image { info: None, .. }))
         )
     });
 }

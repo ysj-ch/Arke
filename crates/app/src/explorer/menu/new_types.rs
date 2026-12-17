@@ -56,6 +56,8 @@ impl Default for NewList {
 
 /// What was read, as it comes back from the background: the types and each one's icon.
 pub(crate) struct NewRead {
+    started: Instant,
+    complete: bool,
     found: NewTypes,
     icons: Vec<Option<arke_core::thumbs::Thumbnail>>,
 }
@@ -65,7 +67,7 @@ pub(crate) struct NewRead {
 struct Known {
     list: NewList,
     read_at: Option<Instant>,
-    reading: bool,
+    started: Option<Instant>,
 }
 
 impl Global for Known {}
@@ -158,12 +160,31 @@ impl Explorer {
         let known = cx.default_global::<Known>();
         let list = known.list.clone();
         let stale = known.read_at.is_none_or(|at| at.elapsed() >= KEPT_FOR);
-        if stale && !known.reading {
-            known.reading = true;
+        if stale
+            && known
+                .started
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+        {
+            let started = Instant::now();
+            known.started = Some(started);
             let shell = Arc::clone(&self.services.shell);
             let tx = self.events_tx.clone();
             spawn_thread("new-types", move || {
                 let found = shell.new_file_types();
+                // Show templates before potentially slow shell icon providers finish.
+                if !found.types.is_empty() {
+                    let early = NewRead {
+                        started,
+                        complete: false,
+                        found: found.clone(),
+                        icons: std::iter::repeat_with(|| None)
+                            .take(found.types.len())
+                            .collect(),
+                    };
+                    let _ = tx.send(AppEvent::ShellMenu(ShellMenuEvent::NewTypes(Box::new(
+                        early,
+                    ))));
+                }
                 // Windows' icon for the extension, else the one the type's class names (a type
                 // registered under a class the shell doesn't map back shows its blank document).
                 let icons = found
@@ -178,7 +199,12 @@ impl Explorer {
                             })
                     })
                     .collect();
-                let read = NewRead { found, icons };
+                let read = NewRead {
+                    started,
+                    complete: true,
+                    found,
+                    icons,
+                };
                 let _ = tx.send(AppEvent::ShellMenu(ShellMenuEvent::NewTypes(Box::new(
                     read,
                 ))));
@@ -190,7 +216,15 @@ impl Explorer {
     /// The types under "New" were read: kept for every menu, and a folder menu open (or about to
     /// show) lists them now.
     pub(super) fn new_types_read(&mut self, read: NewRead, cx: &mut Context<Self>) {
-        let NewRead { found, icons } = read;
+        let NewRead {
+            started,
+            complete,
+            found,
+            icons,
+        } = read;
+        if cx.default_global::<Known>().started != Some(started) {
+            return;
+        }
         let rows: Vec<NewRow> = found
             .types
             .into_iter()
@@ -208,8 +242,10 @@ impl Explorer {
         };
         let known = cx.default_global::<Known>();
         known.list = list.clone();
-        known.read_at = Some(Instant::now());
-        known.reading = false;
+        if complete {
+            known.read_at = Some(Instant::now());
+            known.started = None;
+        }
         if let Some(early) = self.context_menu.early.as_mut() {
             early.menu.show_new_list(&list);
         }

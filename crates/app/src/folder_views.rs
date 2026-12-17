@@ -575,6 +575,9 @@ pub(crate) struct FolderViewStore {
     path: Option<PathBuf>,
     /// The save thread; started on the first save
     writer: Option<flume::Sender<StoredFile>>,
+    drained: Option<flume::Receiver<()>>,
+    dirty: bool,
+    _quit: Option<gpui::Subscription>,
     save_task: Option<Task<()>>,
 }
 
@@ -586,7 +589,12 @@ impl FolderViewStore {
     /// Create the app-wide memory and read the file in the background. `path` is `None` to keep
     /// it in memory only (tests, benchmarks).
     pub(crate) fn init(path: Option<PathBuf>, cx: &mut App) -> Entity<Self> {
-        let store = cx.new(|_| Self {
+        let store = cx.new(|cx| Self {
+            drained: None,
+            dirty: false,
+            _quit: path
+                .is_some()
+                .then(|| cx.on_app_quit(Self::save_before_quit)),
             views: FolderViews::default(),
             loaded: path.is_none(),
             resets: 0,
@@ -645,6 +653,9 @@ impl FolderViewStore {
             self.views = loaded;
         }
         self.loaded = true;
+        if self.dirty {
+            self.schedule_save(cx);
+        }
         cx.notify();
     }
 
@@ -692,11 +703,30 @@ impl FolderViewStore {
         if self.path.is_none() {
             return;
         }
+        self.dirty = true;
+        // Never replace the disk snapshot before the startup merge.
+        if !self.loaded {
+            return;
+        }
         // A newer change replaces the save that hasn't happened yet
         self.save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
             let _ = this.update(cx, |store, _| store.send_to_writer());
         }));
+    }
+
+    fn save_before_quit(&mut self, _: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
+        self.save_task = None;
+        if self.loaded && self.dirty {
+            self.send_to_writer();
+        }
+        self.writer = None;
+        let drained = self.drained.take();
+        async move {
+            if let Some(done) = drained {
+                let _ = done.recv_async().await;
+            }
+        }
     }
 
     fn send_to_writer(&mut self) {
@@ -706,6 +736,8 @@ impl FolderViewStore {
         let file = self.views.to_file();
         let writer = self.writer.get_or_insert_with(|| {
             let (tx, rx) = flume::unbounded::<StoredFile>();
+            let (done, drained) = flume::bounded(1);
+            self.drained = Some(drained);
             // One thread writes everything in order, so an older snapshot can never land after a
             // newer one. It ends when the store (the sender) goes away.
             crate::explorer::spawn_thread("folder-views-save", move || {
@@ -718,12 +750,15 @@ impl FolderViewStore {
                         log::warn!("{err}");
                     }
                 }
+                let _ = done.send(());
             });
             tx
         });
         if writer.send(file).is_err() {
             // The thread couldn't start; try again on the next save
             self.writer = None;
+        } else {
+            self.dirty = false;
         }
     }
 }
@@ -731,6 +766,29 @@ impl FolderViewStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn quit_flushes_view_before_delay(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("views.json");
+        let store = cx.update(|cx| FolderViewStore::init(Some(file.clone()), cx));
+        let folder = dir.path().join("example");
+        store.update(cx, |s, cx| {
+            assert!(s.loaded());
+            s.record(&folder, icons(), cx);
+        });
+        cx.quit();
+        // GPUI's test executor can reach its simulated shutdown timeout before the OS writer runs.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !file.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "quit did not submit the snapshot"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(load(&file).unwrap().peek(&folder), Some(icons()));
+    }
 
     fn fv(view: ViewMode, column: SortColumn, ascending: bool) -> FolderView {
         FolderView {

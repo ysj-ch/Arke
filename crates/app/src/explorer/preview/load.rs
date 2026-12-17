@@ -579,6 +579,16 @@ pub(super) fn load(
     if entry.is_dir_like() {
         return load_folder(fs, path, show_hidden, sort);
     }
+    // Ask the isolated Windows thumbnail host for a cover when our parser cannot run.
+    if (matches!(entry.extension(), "doc" | "ppt" | "vsdx" | "vsd" | "xls")
+        || (entry.extension() == "pptx" && size > arke_core::office::MAX_FILE))
+        && size > 0
+        && !entry.is_cloud_placeholder()
+        && !arke_core::remote::is_remote(path)
+        && let Ok(Some(image)) = shell.video_thumbnail(path, IMAGE_SIDE)
+    {
+        return picture_data(image);
+    }
     if let Some(office) = arke_core::office::office_kind(&entry.name) {
         return load_office(fs, path, size, office, 0);
     }

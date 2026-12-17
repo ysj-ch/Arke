@@ -165,6 +165,12 @@ fn an_open_menu_keeps_the_selection_it_was_opened_on(cx: &mut TestAppContext) {
         cx.notify();
     });
     cx.simulate_mouse_move(over(2.), None, Modifiers::none());
+    rest(cx);
+    assert_eq!(
+        selected(cx),
+        ["a.txt", "c.txt"],
+        "hover preserves a drag group"
+    );
     right_click(cx, 2.);
     rest(cx);
     assert_eq!(selected(cx), ["a.txt", "c.txt"]);

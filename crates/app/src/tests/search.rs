@@ -320,6 +320,20 @@ fn resting_the_pointer_selects_a_search_hit(cx: &mut TestAppContext) {
         });
         assert_eq!(selected, [hits[ix].clone()], "resting on hit {ix}");
     }
+    let first = cx.debug_bounds("row-0").unwrap().center();
+    cx.simulate_click(first, gpui::Modifiers::control());
+    cx.run_until_parked();
+    assert_eq!(view.update(cx, |v, _| v.selected_hits().len()), 2);
+    let bounds = cx.debug_bounds("row-1").unwrap();
+    cx.simulate_mouse_move(
+        bounds.center(),
+        None::<gpui::MouseButton>,
+        gpui::Modifiers::none(),
+    );
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(1000));
+    cx.run_until_parked();
+    assert_eq!(view.update(cx, |v, _| v.selected_hits().len()), 2);
     cx.update(|_, cx| crate::prefs::apply(&crate::settings::Settings::default(), cx));
 }
 

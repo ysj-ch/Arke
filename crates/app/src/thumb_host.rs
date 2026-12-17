@@ -55,6 +55,8 @@ enum Kind {
     /// Windows' thumbnail of a video (or an audio file's cover art).
     #[default]
     Video,
+    #[cfg(windows)]
+    StatusIcon,
     /// First page of a PDF, from the Windows PDF renderer.
     Pdf,
     /// A video's or audio file's details, from the property system; no picture.
@@ -160,6 +162,9 @@ pub(crate) fn run() {
 #[cfg(not(test))]
 fn make(kind: Kind, path: &Path, max_side: u32) -> Result<Thumbnail, String> {
     match kind {
+        #[cfg(windows)]
+        Kind::StatusIcon => arke_platform::windows::dragimage::status_icon(path, max_side)
+            .ok_or_else(|| "no shell icon".to_owned()),
         Kind::Video => crate::platform::sys::make_video_thumbnail(path, max_side),
         Kind::Pdf => crate::platform::sys::render_pdf_page(path, 0, (max_side, max_side))
             .map(|r| r.image)
@@ -276,6 +281,19 @@ static PDF_STATES: [OnceLock<Mutex<State>>; 2] = [const { OnceLock::new() }; 2];
 /// Which PDF host to wait for when both are busy.
 static PDF_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(windows)]
+pub(crate) fn status_icon(path: &Path, px: u32) -> Option<Thumbnail> {
+    static ICONS: OnceLock<Mutex<State>> = OnceLock::new();
+    ask(
+        &mut ICONS.get_or_init(Mutex::default).lock(),
+        Kind::StatusIcon,
+        path,
+        px.max(32),
+    )
+    .ok()
+    .flatten()
+}
+
 /// Windows' thumbnail for a video, fitted within `max_side`, from the host process. `Ok(None)`
 /// when the file has none (unsupported format, no codec, or decoding it hung or crashed twice).
 pub(crate) fn video_thumbnail(path: &Path, max_side: u32) -> Result<Option<Thumbnail>, HostError> {
@@ -377,6 +395,8 @@ fn gave_up_note(kind: Kind, path: &Path, why: Option<&str>) -> (String, String) 
         .extension()
         .map_or_default(|e| e.to_string_lossy().to_ascii_lowercase());
     let source = match kind {
+        #[cfg(windows)]
+        Kind::StatusIcon => "Windows shell overlays",
         Kind::Pdf => "the PDF renderer",
         Kind::Video | Kind::Details | Kind::Cached | Kind::Cloud => "Windows' thumbnail providers",
     };

@@ -1114,10 +1114,10 @@ impl Explorer {
             if self.hover_key(ix).is_none_or(|key| &*key != name) {
                 return;
             }
-            if self.search_pick.picked
-                && self.search_pick.selection.len() == 1
-                && self.search_pick.selection.contains(name)
-                && self.search.cursor == Some(ix)
+            if self.search_pick.selection.len() > 1
+                || (self.search_pick.picked
+                    && self.search_pick.selection.contains(name)
+                    && self.search.cursor == Some(ix))
             {
                 return;
             }
@@ -1130,7 +1130,8 @@ impl Explorer {
         if view.get(ix).is_none_or(|e| &*e.name != name) {
             return;
         }
-        if self.selection.len() == 1 && self.selection.contains(name) && self.cursor == Some(ix) {
+        // Preserve a multi-selection while the pointer moves to a drag source (#1949).
+        if self.selection.len() > 1 || (self.selection.contains(name) && self.cursor == Some(ix)) {
             return;
         }
         self.selection.select_only(&view, ix);

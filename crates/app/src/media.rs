@@ -328,6 +328,11 @@ pub(crate) fn start_icon_probe(
     let spawned = std::thread::Builder::new()
         .name("icon-probe".into())
         .spawn(move || {
+            #[cfg(windows)]
+            if arke_platform::windows::dragimage::has_tortoise() {
+                OVERLAYS.store(true, std::sync::atomic::Ordering::Relaxed);
+                changed();
+            }
             while let Ok(ext) = rx.recv() {
                 let per_file = source(&ext)
                     .is_some_and(|icon| arke_core::filetype::default_icon_is_the_file(&icon));
@@ -338,6 +343,17 @@ pub(crate) fn start_icon_probe(
     if let Err(e) = spawned {
         log::warn!("icon probe thread: {e}");
     }
+}
+
+#[cfg(windows)]
+static OVERLAYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+fn wants_overlay(path: &Path) -> bool {
+    OVERLAYS.load(std::sync::atomic::Ordering::Relaxed)
+        && path.is_absolute()
+        && !arke_core::remote::is_remote(path)
+        && !arke_core::path::is_network_with(path, |_| false)
 }
 
 impl MediaKey {
@@ -355,6 +371,16 @@ impl MediaKey {
 
     /// Key for the file at `path` (whose listing entry is `entry`).
     pub(crate) fn at(path: PathBuf, entry: &Entry, thumbnail_px: Option<u32>) -> Option<Self> {
+        #[cfg(windows)]
+        if thumbnail_px.is_none() && !entry.is_cloud_placeholder() && wants_overlay(&path) {
+            return Some(Self {
+                path,
+                modified: entry.modified,
+                size: entry.size,
+                kind: MediaKind::SystemIcon,
+                px: 0,
+            });
+        }
         if entry.is_dir_like() {
             return Self::folder_icon(path, entry);
         }
@@ -1377,6 +1403,11 @@ impl MediaStore {
                             &key.path,
                             icon_request_px(key.px),
                         ),
+                        #[cfg(windows)]
+                        None if wants_overlay(&key.path) => {
+                            crate::thumb_host::status_icon(&key.path, key.px)
+                                .or_else(|| shell.file_icon(&key.path, icon_request_px(key.px)))
+                        }
                         None => shell.file_icon(&key.path, icon_request_px(key.px)),
                     },
                 }

@@ -3032,3 +3032,5 @@ fn past_double_click_time(cx: &mut VisualTestContext) {
         .advance_clock(crate::platform::sys::double_click_time() + Duration::from_millis(50));
     cx.run_until_parked();
 }
+
+mod local_windows;

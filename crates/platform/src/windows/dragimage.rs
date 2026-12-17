@@ -523,6 +523,51 @@ pub(crate) fn link_overlay(px: u32) -> Option<Thumbnail> {
     })
 }
 
+/// Detect Tortoise shell extensions once on the background icon probe.
+pub fn has_tortoise() -> bool {
+    crate::windows::reg_subkeys(
+        windows::Win32::System::Registry::HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\ShellIconOverlayIdentifiers",
+    )
+    .iter()
+    .any(|name| {
+        name.trim_start()
+            .to_ascii_lowercase()
+            .starts_with("tortoise")
+    })
+}
+
+/// Only called in the thumbnail child process. Windows chooses the highest priority overlay.
+pub fn status_icon(path: &Path, px: u32) -> Option<Thumbnail> {
+    use windows::Win32::UI::Shell::{SHGFI_ADDOVERLAYS, SHGFI_ICON, SHGFI_SMALLICON};
+    if crate::windows::is_network_path(path) {
+        return None;
+    }
+    let _com = Com::init().ok()?;
+    let name = wide(path.as_os_str());
+    let mut info = SHFILEINFOW::default();
+    let mut flags = SHGFI_ICON | SHGFI_ADDOVERLAYS;
+    if px <= 16 {
+        flags |= SHGFI_SMALLICON;
+    }
+    // SAFETY: name is NUL terminated and info is writable for the supplied structure size.
+    let ok = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(name.as_ptr()),
+            Default::default(),
+            Some(&raw mut info),
+            size_of::<SHFILEINFOW>() as u32,
+            flags,
+        )
+    };
+    if ok == 0 || info.hIcon.is_invalid() {
+        return None;
+    }
+    // SAFETY: SHGFI_ICON transfers an owned icon to the caller.
+    let icon = unsafe { Owned::new(info.hIcon) };
+    icon_bitmap(*icon)
+}
+
 pub(crate) fn list_icon(list: u32, index: i32) -> Option<Thumbnail> {
     let list = i32::try_from(list).ok()?;
     // SAFETY: the system image list is a process-wide COM object.
@@ -531,9 +576,13 @@ pub(crate) fn list_icon(list: u32, index: i32) -> Option<Thumbnail> {
     let icon = unsafe { images.GetIcon(index, ILD_TRANSPARENT.0) }.ok()?;
     // SAFETY: GetIcon made a new icon that only this function holds; destroyed on drop.
     let icon = unsafe { Owned::new(icon) };
+    icon_bitmap(*icon)
+}
+
+fn icon_bitmap(icon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Option<Thumbnail> {
     let mut parts = ICONINFO::default();
     // SAFETY: icon is a valid icon; parts is a valid out struct.
-    unsafe { GetIconInfo(*icon, &raw mut parts) }.ok()?;
+    unsafe { GetIconInfo(icon, &raw mut parts) }.ok()?;
     // SAFETY: GetIconInfo made both bitmaps for this caller; deleted on drop, after they are
     // read.
     let color = unsafe { Owned::new(parts.hbmColor) };

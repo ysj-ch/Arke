@@ -123,14 +123,23 @@ impl NetProbe for WinNetProbe {
     }
 
     fn reconnect(&self, path: &Path) -> Option<std::io::Result<()>> {
+        if arke_core::network_policy::restricted() {
+            return None;
+        }
         unavailable_drive(path).map(reconnect_drive)
     }
 
     fn reach(&self, server: &str) -> Reach {
+        if !arke_core::network_policy::host_allowed(server) {
+            return Reach::Down;
+        }
         arke_core::net::tcp_reach_with(server, resolve_wide, RESOLVE_BUDGET, CONNECT_TIMEOUT)
     }
 
     fn shares(&self, server: &str) -> std::io::Result<Vec<Share>> {
+        if !arke_core::network_policy::host_allowed(server) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
         server_shares(server)
     }
 }

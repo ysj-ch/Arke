@@ -2516,6 +2516,7 @@ impl Shell for WinShell {
     }
 
     fn net_connect(&self, request: &crate::shell::NetConnect) -> Result<Option<u32>, ShellError> {
+        arke_core::network_policy::check(&request.share)?;
         debug_assert!(!arke_core::fs::is_ui_thread());
         Ok(crate::platform::windows::net::connect(request)?)
     }
@@ -2526,6 +2527,9 @@ impl Shell for WinShell {
     }
 
     fn map_drive_dialog(&self, owner: Option<WindowRef>) -> Result<bool, ShellError> {
+        if arke_core::network_policy::restricted() {
+            return Ok(false);
+        }
         Ok(crate::platform::windows::net::drive_dialog(owner, true)?)
     }
 

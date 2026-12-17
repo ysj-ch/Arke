@@ -123,6 +123,9 @@ pub(crate) async fn connect(
 ) -> RemoteResult<SftpConn> {
     let user = url.user.clone().ok_or(RemoteError::NeedsLogin)?;
     let host = url.host.clone();
+    if !arke_core::network_policy::host_allowed(&host) {
+        return Err(RemoteError::Denied);
+    }
     let addrs: Vec<std::net::SocketAddr> = timed(CONNECT_TIMEOUT, async {
         tokio::net::lookup_host((host.as_str(), url.port))
             .await

@@ -1212,7 +1212,12 @@ fn parse_reply(line: &[u8]) -> Option<HostReply> {
 /// The command that starts a host: this exe with [`HOST_ARG`]; in tests the test binary running
 /// only `again::tests::host_child`, a stand-in.
 fn host_command(spare: bool) -> std::io::Result<Command> {
-    let mut command = Command::new(std::env::current_exe()?);
+    let exe = std::env::current_exe()?;
+    let mut command = Command::new(if arke_core::network_policy::active().is_some() {
+        exe.with_file_name("ArkeShell.exe")
+    } else {
+        exe
+    });
     if cfg!(test) {
         command
             .args([
@@ -1395,6 +1400,9 @@ fn recycle_if_due() {
 
 /// Starts a spare in the background, [`SPARE_AFTER`] from now, unless one is there or on its way.
 fn ensure_spare() {
+    if arke_core::network_policy::active().is_some_and(|p| !p.warm) {
+        return;
+    }
     if NEXT.lock().is_some() || SPARE_STARTING.swap(true, Ordering::AcqRel) {
         return;
     }

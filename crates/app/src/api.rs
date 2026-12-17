@@ -678,6 +678,9 @@ impl Env for NotRunning {
 
 /// Answers a request from either channel and queues its work for the UI thread.
 pub(crate) fn serve(request: &[u8], target: Target, queue: &flume::Sender<Action>) -> Vec<u8> {
+    if arke_core::network_policy::active().is_some_and(|p| !p.api) {
+        return error_reply(&ApiError::new(ErrorCode::Unavailable, "Local API disabled"));
+    }
     let answer = answer(request, target, &Live);
     if let Some(action) = answer.action
         && queue.send(action).is_err()

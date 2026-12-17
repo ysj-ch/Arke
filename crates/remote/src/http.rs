@@ -119,7 +119,9 @@ impl Session {
     /// 10 s, `connect_ms` to connect, send and receive 30 s each.
     pub fn open(agent: &str, proxy: Option<&str>, connect_ms: i32) -> windows::core::Result<Self> {
         let agent = wide(agent);
-        let proxy = proxy.map(wide);
+        let proxy = proxy
+            .filter(|_| !arke_core::network_policy::restricted())
+            .map(wide);
         let raw = match &proxy {
             // SAFETY: the strings are NUL-terminated and outlive the call.
             Some(proxy) => unsafe {
@@ -135,7 +137,11 @@ impl Session {
             None => unsafe {
                 WinHttpOpen(
                     PCWSTR(agent.as_ptr()),
-                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    if arke_core::network_policy::restricted() {
+                        windows::Win32::Networking::WinHttp::WINHTTP_ACCESS_TYPE_NO_PROXY
+                    } else {
+                        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+                    },
                     PCWSTR::null(),
                     PCWSTR::null(),
                     0,
@@ -416,6 +422,9 @@ impl WinHttp {
         progress: Progress<'_>,
     ) -> RemoteResult<(u16, Option<String>)> {
         let url = split_url(url).ok_or_else(|| RemoteError::Server(format!("bad URL {url}")))?;
+        if !arke_core::network_policy::host_allowed(url.host) {
+            return Err(RemoteError::Denied);
+        }
         let fail = |e: windows::core::Error| describe(&e, url.host);
         let exchange = self.session.exchange(&url, method).map_err(fail)?;
         exchange.no_redirects().map_err(fail)?;

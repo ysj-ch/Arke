@@ -196,8 +196,28 @@ pub(crate) const INDEXD_ARG: &str = "--indexd";
 /// Runs Arke with this process's command line: what `arke.exe` does (its `main` only calls
 /// this). Returns the process's exit code.
 pub fn run() -> std::process::ExitCode {
+    #[cfg(windows)]
+    if let Some(max) = option_env!("ARKE_NETWORK_MAX") {
+        arke_core::network_policy::init(max, platform::sys::is_network_path);
+    }
     text_input::set_edit_labels(edit_label);
     let args = text_args();
+    if args.get(1).map(String::as_str) == Some("--network-status")
+        && let Some(p) = arke_core::network_policy::active()
+    {
+        crate::bench_index::console::attach();
+        let decision = args
+            .get(2)
+            .map(|v| arke_core::network_policy::host_allowed(v));
+        crate::bench_index::console::stdout(&format!(
+            "mode={:?} max={} api={} warm={} allowed={decision:?}\n",
+            p.mode,
+            option_env!("ARKE_NETWORK_MAX").unwrap_or("offline"),
+            p.api,
+            p.warm
+        ));
+        return std::process::ExitCode::SUCCESS;
+    }
     // Started by the system's permission prompt (Linux's `pkexec`), the program is only the
     // helper that runs an operation as administrator, before anything else is read or started.
     #[cfg(not(windows))]
@@ -620,7 +640,11 @@ fn app_main(mut args: Args) {
         if bench.is_none() {
             let (pending_tx, pending_rx) = flume::bounded(1);
             explorer::spawn_thread("update-cleanup", move || {
-                let pending = update::clean_up_old();
+                let pending = if arke_core::network_policy::active().is_none() {
+                    update::clean_up_old()
+                } else {
+                    None
+                };
                 if pending.is_some() {
                     update_quiet::probe_install_folder();
                 }
@@ -642,7 +666,7 @@ fn app_main(mut args: Args) {
                 if let Ok(Some(file)) = pending_rx.recv_async().await {
                     cx.update(|cx| update_quiet::restore(file, cx));
                 }
-                loop {
+                while arke_core::network_policy::active().is_none() {
                     cx.update(update::auto_check);
                     cx.background_executor()
                         .timer(Duration::from_secs(3600))
@@ -679,7 +703,9 @@ fn app_main(mut args: Args) {
             }
         }
         if !benchmarking {
-            prewarm_shell_host();
+            if arke_core::network_policy::active().is_none_or(|p| p.warm) {
+                prewarm_shell_host();
+            }
             // What the system drive's Recycle Bin holds, for the first delete (#379).
             platform::sys::warm_up_recycle_bin();
             // How pinned Windows commands looked, for the first menu (#278).

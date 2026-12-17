@@ -34,6 +34,7 @@ fn unsupported() -> io::Error {
 
 impl Fs for RoutingFs {
     fn read_dir(&self, path: &Path) -> io::Result<DirIter> {
+        arke_core::network_policy::check(path)?;
         match RemoteUrl::from_path(path) {
             Some(url) => {
                 let entries = self.remotes.list(&url)?;
@@ -44,6 +45,7 @@ impl Fs for RoutingFs {
     }
 
     fn stat(&self, path: &Path) -> io::Result<Entry> {
+        arke_core::network_policy::check(path)?;
         match RemoteUrl::from_path(path) {
             Some(url) => Ok(self.remotes.stat(&url)?),
             None => self.local.stat(path),
@@ -53,6 +55,7 @@ impl Fs for RoutingFs {
     /// Remote listings carry the names as they are; only local items can be found under another
     /// spelling (#310).
     fn listed_name(&self, path: &Path) -> Option<String> {
+        arke_core::network_policy::check(path).ok()?;
         if RemoteUrl::from_path(path).is_some() {
             return None;
         }
@@ -68,6 +71,7 @@ impl Fs for RoutingFs {
     /// A server only has its listing; a local folder is walked by the local file system's own
     /// (much cheaper) walk, as it was before the router.
     fn scan_sizes(&self, dir: &Path, each: &mut dyn FnMut(SizeItem)) -> io::Result<()> {
+        arke_core::network_policy::check(dir)?;
         if RemoteUrl::from_path(dir).is_some() {
             return scan_sizes_by_listing(self, dir, each);
         }
@@ -75,6 +79,7 @@ impl Fs for RoutingFs {
     }
 
     fn watch(&self, path: &Path, on_event: WatchCallback) -> io::Result<Box<dyn Send>> {
+        arke_core::network_policy::check(path)?;
         if RemoteUrl::from_path(path).is_some() {
             return Err(unsupported());
         }
@@ -82,6 +87,7 @@ impl Fs for RoutingFs {
     }
 
     fn watch_tree(&self, path: &Path, on_event: WatchCallback) -> io::Result<Box<dyn Send>> {
+        arke_core::network_policy::check(path)?;
         if RemoteUrl::from_path(path).is_some() {
             return Err(unsupported());
         }
@@ -89,6 +95,7 @@ impl Fs for RoutingFs {
     }
 
     fn watch_changes(&self, path: &Path, on_change: ChangeCallback) -> io::Result<Box<dyn Send>> {
+        arke_core::network_policy::check(path)?;
         if RemoteUrl::from_path(path).is_some() {
             return Err(unsupported());
         }
@@ -96,6 +103,7 @@ impl Fs for RoutingFs {
     }
 
     fn read(&self, path: &Path, max_len: u64) -> io::Result<Vec<u8>> {
+        arke_core::network_policy::check(path)?;
         match RemoteUrl::from_path(path) {
             Some(url) => Ok(self.remotes.read(&url, max_len)?),
             None => self.local.read(path, max_len),
@@ -103,6 +111,7 @@ impl Fs for RoutingFs {
     }
 
     fn read_head(&self, path: &Path, len: u64) -> io::Result<Vec<u8>> {
+        arke_core::network_policy::check(path)?;
         match RemoteUrl::from_path(path) {
             Some(url) => Ok(self.remotes.read_head(&url, len)?),
             None => self.local.read_head(path, len),
@@ -110,6 +119,7 @@ impl Fs for RoutingFs {
     }
 
     fn read_link(&self, path: &Path) -> io::Result<std::path::PathBuf> {
+        arke_core::network_policy::check(path)?;
         if RemoteUrl::from_path(path).is_some() {
             return Err(unsupported());
         }
@@ -117,6 +127,7 @@ impl Fs for RoutingFs {
     }
 
     fn open(&self, path: &Path) -> io::Result<Box<dyn arke_core::fs::ReadSeek>> {
+        arke_core::network_policy::check(path)?;
         match RemoteUrl::from_path(path) {
             Some(url) => {
                 let local = self.remotes.fetch(&url, crate::hub::PREVIEW_MAX)?;
@@ -127,6 +138,7 @@ impl Fs for RoutingFs {
     }
 
     fn open_sequential(&self, path: &Path) -> io::Result<Box<dyn arke_core::fs::ReadSeek>> {
+        arke_core::network_policy::check(path)?;
         match RemoteUrl::from_path(path) {
             Some(_) => self.open(path),
             None => self.local.open_sequential(path),

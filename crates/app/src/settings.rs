@@ -2030,6 +2030,18 @@ impl SettingsStore {
         self.loaded = true;
         self.last_session_folder = loaded.recent.first().cloned();
         let file = loaded.clone();
+        loaded.apply_distribution();
+        if arke_core::network_policy::active().is_some()
+            && let Ok(exe) = std::env::current_exe()
+        {
+            let once = exe.with_file_name("integration.once");
+            if let Ok(request) = std::fs::read_to_string(&once) {
+                loaded.open_folders_in_arke = matches!(request.trim(), "folders" | "win-e");
+                loaded.win_e_opens_arke = request.trim() == "win-e";
+                loaded.keep_running |= loaded.open_folders_in_arke;
+                let _ = std::fs::remove_file(once);
+            }
+        }
         // What this start found out about RedirectionGuard, written like any change.
         loaded.redirection_guard_by_policy =
             crate::platform::sys::remembered_redirection_policy(loaded.redirection_guard_by_policy);
@@ -2057,6 +2069,7 @@ impl SettingsStore {
     pub(crate) fn update(&mut self, f: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
         let before = self.settings.clone();
         f(&mut self.settings);
+        self.settings.apply_distribution();
         if self.settings == before {
             return;
         }
@@ -2171,6 +2184,16 @@ fn switch(bytes: &[u8], key: &str) -> bool {
         .ok()
         .and_then(|v| v.get(key).and_then(serde_json::Value::as_bool))
         .unwrap_or(false)
+}
+
+impl Settings {
+    fn apply_distribution(&mut self) {
+        if arke_core::network_policy::active().is_some() {
+            self.update_auto = false;
+            self.search_network_auto = false;
+            self.network_thumbnails = false;
+        }
+    }
 }
 
 fn load(path: &Path) -> Option<Settings> {
@@ -2531,6 +2554,9 @@ impl Settings {
     /// Network locations global search actually indexes: user-added ones plus, when auto is on, network
     /// drives `drives` and recent shares, minus exclusions.
     pub(crate) fn searched_network(&self, drives: &[PathBuf]) -> Vec<PathBuf> {
+        if arke_core::network_policy::active().is_some() {
+            return Vec::new();
+        }
         let mut out = self.search_network.clone();
         if self.search_network_auto {
             for p in drives.iter().chain(&self.net_places) {

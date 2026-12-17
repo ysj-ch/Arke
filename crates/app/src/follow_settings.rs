@@ -219,7 +219,10 @@ pub(crate) fn follow_takeover_setting(
             return;
         }
         // Not in portable mode: it is the folder registration's half (#345).
-        let wanted = store.settings.open_folders_in_arke
+        // Guarded installs route folder verbs through the launcher. Never recapture
+        // an Explorer window it opened during recovery.
+        let wanted = arke_core::network_policy::active().is_none()
+            && store.settings.open_folders_in_arke
             && store.settings.keep_running
             && !paths::is_portable();
         platform::tray::set_takeover(wanted);

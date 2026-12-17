@@ -271,6 +271,9 @@ pub fn tcp_reach_with(
     resolve_budget: Duration,
     connect_timeout: Duration,
 ) -> Reach {
+    if !crate::network_policy::host_allowed(server) {
+        return Reach::Down;
+    }
     // Name resolution can hang (NetBIOS/LLMNR), so it runs on another thread; past the budget we
     // report Unknown.
     let (tx, rx) = flume::bounded(1);

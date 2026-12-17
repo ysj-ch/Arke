@@ -119,6 +119,7 @@ pub(super) fn single_window(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> Any
 /// Explorer (the approval to register Arke for them was declined, or the setting was on before
 /// Arke asked), a line under it says so, with "Fix" to ask again (#451, #629).
 pub(super) fn takeover(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
+    let distribution = arke_core::network_policy::active();
     let on = p.s.open_folders_in_arke;
     let row = card(
         Icon::Folder,
@@ -131,10 +132,38 @@ pub(super) fn takeover(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElem
             }
         }),
     );
-    unless_portable(icon_line(
-        admin_line(row, on, cx),
+    let row = unless_portable(icon_line(
+        if distribution.is_some_and(|policy| !policy.admin) {
+            row
+        } else {
+            admin_line(row, on, cx)
+        },
         on && p.panel.direct_launch,
-    ))
+    ));
+    if let Some(policy) = distribution {
+        let mode = match policy.mode {
+            arke_core::network_policy::Mode::Offline => "离线",
+            arke_core::network_policy::Mode::Intranet => "内网",
+            arke_core::network_policy::Mode::Manual => "手动联网",
+        };
+        let button = crate::components::Button::new("network-policy", "管理策略".to_owned())
+            .in_row()
+            .key_stop()
+            .on_click(|_, _, _| {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ =
+                        std::process::Command::new(exe.with_file_name("ArkeSettings.exe")).spawn();
+                }
+            })
+            .into_any_element();
+        return div()
+            .flex()
+            .flex_col()
+            .child(row)
+            .child(sub_row(format!("网络与隐私 · {mode}").into(), button))
+            .into_any_element();
+    }
+    row
 }
 
 /// `row` with the line about the taskbar's File Explorer icon under it, where Windows sends that

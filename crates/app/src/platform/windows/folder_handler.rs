@@ -40,6 +40,19 @@ impl Handler {
             return None;
         }
         let exe = std::env::current_exe().ok()?;
+        let exe = if arke_core::network_policy::active().is_some() {
+            let launcher = exe
+                .parent()?
+                .parent()?
+                .join("Arke-YSJ-Recovery")
+                .join("arke.exe");
+            if !launcher.is_file() {
+                return None;
+            }
+            launcher
+        } else {
+            exe
+        };
         let dir = settings_dir()?;
         Some(Self::new(
             Arc::new(super::registry::UserRegistry),
@@ -81,6 +94,15 @@ impl Handler {
     /// when COM works they never hold an empty `DelegateExecute` on the way, not even while
     /// repairing a registration (#540). A check that passes again changes nothing.
     fn register(&self, win_e: bool) -> Result<folder_handler::Applied, folder_handler::Error> {
+        if arke_core::network_policy::active().is_some() {
+            return folder_handler::apply_mode(
+                &*self.registry,
+                &*self.backup,
+                &self.exe,
+                win_e,
+                VerbMode::Command,
+            );
+        }
         let now = if folder_handler::uses_com(&*self.registry) {
             VerbMode::Com
         } else {
@@ -282,7 +304,7 @@ pub(crate) fn follow_registration(store: &Entity<SettingsStore>, resident: bool,
     };
     // Only the resident Arke asks for approval to register the class machine-wide: one prompt
     // for one change, whichever window it was made in.
-    let handler = if resident {
+    let handler = if resident && arke_core::network_policy::active().is_none_or(|p| p.admin) {
         let machine = Arc::new(machine_class::SystemMachine::new(handler.exe.clone()));
         let jobs = machine_class::start(machine, cx);
         handler

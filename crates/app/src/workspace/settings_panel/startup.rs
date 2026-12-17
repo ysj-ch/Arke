@@ -142,25 +142,30 @@ pub(super) fn takeover(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElem
     ));
     if let Some(policy) = distribution {
         let mode = match policy.mode {
-            arke_core::network_policy::Mode::Offline => "离线",
-            arke_core::network_policy::Mode::Intranet => "内网",
-            arke_core::network_policy::Mode::Manual => "手动联网",
+            arke_core::network_policy::Mode::Offline => t!("settings.policy_offline"),
+            arke_core::network_policy::Mode::Intranet => t!("settings.policy_intranet"),
+            arke_core::network_policy::Mode::Manual => t!("settings.policy_manual"),
         };
-        let button = crate::components::Button::new("network-policy", "管理策略".to_owned())
-            .in_row()
-            .key_stop()
-            .on_click(|_, _, _| {
-                if let Ok(exe) = std::env::current_exe() {
-                    let _ =
-                        std::process::Command::new(exe.with_file_name("ArkeSettings.exe")).spawn();
-                }
-            })
-            .into_any_element();
+        let button = crate::components::Button::new(
+            "network-policy",
+            t!("settings.policy_manage").to_string(),
+        )
+        .in_row()
+        .key_stop()
+        .on_click(|_, _, _| {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe.with_file_name("ArkeSettings.exe")).spawn();
+            }
+        })
+        .into_any_element();
         return div()
             .flex()
             .flex_col()
             .child(row)
-            .child(sub_row(format!("网络与隐私 · {mode}").into(), button))
+            .child(sub_row(
+                format!("{} · {mode}", t!("settings.policy")).into(),
+                button,
+            ))
             .into_any_element();
     }
     row

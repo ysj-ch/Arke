@@ -59,7 +59,7 @@ pub fn check(path: &Path) -> std::io::Result<()> {
         log::warn!("network policy: remote path blocked");
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            "Arke 网络策略已阻止此位置",
+            rust_i18n::t!("io.policy_denied").into_owned(),
         ));
     }
     Ok(())

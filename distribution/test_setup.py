@@ -47,11 +47,11 @@ change('f.ShowDialog();','''
                 var record=box.Controls.OfType<CheckBox>().Single();
                 record.Checked=true;list.SetItemChecked(7,false);
                 if(record.Checked||record.Enabled){box.DialogResult=DialogResult.Cancel;return;}
-                list.SetItemChecked(7,true);record.Checked=true;list.SetItemChecked(9,true);
+                list.SetItemChecked(7,true);record.Checked=true;list.SetItemChecked(9,true);list.SetItemChecked(10,true);list.SetItemChecked(11,true);
                 box.DialogResult=DialogResult.OK;
             };
             timer.Start();choose.PerformClick();timer.Dispose();
-            Require(history && Catalog.Enabled(features).Contains("ssh"),"interactive tools");
+            Require(history && Catalog.Enabled(features).Contains("ssh") && Catalog.Enabled(features).Contains("remote") && Catalog.Enabled(features).Contains("serial"),"interactive tools");
         }
         f.Hide();
     }
@@ -78,12 +78,41 @@ change('            return Show(true);','''
     Require(File.ReadAllText(Path.Combine(App,"integration.once"))=="folders","takeover");
     Require(File.Exists(Entry) && File.Exists(DesktopLink) && File.Exists(Preferences) && File.Exists(RestoreLink),"shortcuts");
     string before=File.ReadAllText(Config);
+    string remote=Path.Combine(App,"Remote","ArkeRemote.exe"),serial=Path.Combine(App,"Serial","ArkeSerial.exe");
+    Require(!File.Exists(remote) && !File.Exists(serial),"optional binaries absent by default");
+    string both=Options(Build.Default,Defaults,true,false,false)+Catalog.Options("remote,serial",false);
+    if(!Catalog.CanRemote){
+        Directory.CreateDirectory(Path.GetDirectoryName(remote));
+        File.WriteAllText(remote,"previous manual edition");
+        File.WriteAllText(Path.Combine(App,"Remote","personal.txt"),"leave alone");
+    }
+    Install(both,"keep",false);
+    if(!Catalog.CanRemote)Require(!File.Exists(Path.Combine(App,"Remote.pkg")) && File.Exists(Path.Combine(App,"Remote","personal.txt")),"retire previous edition only");
+    Require(File.Exists(serial) && File.Exists(remote)==Catalog.CanRemote,"selective install");
+    Configure(Options(0,Defaults,false,false,false)+Catalog.Options("remote,serial",false));
+    Require(!File.Exists(remote) && File.Exists(serial),"offline only serial");
+    Configure(both);
+    Require(File.Exists(remote)==Catalog.CanRemote && File.Exists(serial),"reenable components");
+    Configure(before);
+    Require(!File.Exists(remote) && !File.Exists(serial),"disable on settings");
+    if(Catalog.CanRemote){
+        string archive=Path.Combine(App,"Remote.pkg");
+        byte[] good=File.ReadAllBytes(archive);
+        File.WriteAllBytes(archive,new byte[]{0,1,2});
+        bool rejected=false;
+        try{Configure(both);}catch(InvalidDataException){rejected=true;}
+        Require(rejected && !File.Exists(remote) && !File.Exists(serial) && File.ReadAllText(Config)==before,"reject corrupt remote and roll back serial");
+        File.WriteAllBytes(archive,good);
+    }
     File.WriteAllText(Path.Combine(Programs,"fail.test"),"");
     bool failed=false;
-    try {Install(Options(0,Defaults,false,false,false),"off",true);}catch(IOException){failed=true;}
+    try {Install(both,"off",true);}catch(IOException){failed=true;}
     Require(failed && File.ReadAllText(Config)==before && File.ReadAllText(Path.Combine(App,"integration.once"))=="folders","rollback");
+    Require(!File.Exists(remote) && !File.Exists(serial),"rollback components");
     Require(Hash(Exe)==Build.Sha && Hash(Backup)==Build.Sha,"payload restore");
+    Configure(both);
     Remove();
+    Require(!File.Exists(remote) && !File.Exists(serial) && !File.Exists(Path.Combine(App,"Serial.pkg")) && !File.Exists(Path.Combine(App,"Remote.pkg")),"uninstall components");
     Require(!File.Exists(Entry) && !File.Exists(DesktopLink) && !File.Exists(Exe) && !File.Exists(Guard) && !File.Exists(Path.Combine(App,"ArkeTools.exe")) && File.Exists(Path.Combine(Programs,"restore.test")),"uninstall");
     return 0;''')
 change('bool silent=args.Length>0 && (args[0]=="--verify" || args[0]=="--install");','bool silent=true;')
@@ -105,4 +134,4 @@ with tempfile.TemporaryDirectory(dir='target') as tmp:
             print(result.stderr)
             print((d/'Arke-YSJ-Recovery/recovery.log').read_text('utf8'))
             raise SystemExit(1)
-        print('Mode',mode,'UI, settings, shortcuts, install, rollback and uninstall OK',flush=True)
+        print('Mode',mode,'UI, optional install, disable/re-enable, package verification, rollback and uninstall OK',flush=True)

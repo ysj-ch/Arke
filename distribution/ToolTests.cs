@@ -144,7 +144,7 @@ internal sealed partial class Tools {
     }
     static void RenderTests(string root,string src,string images) {
         using(var window=new Tools(root,new[]{src},false)){
-            Test(window.pages.Count==10,"all components");
+            Test(window.pages.Count==12,"all components");
             window.ShowInTaskbar=false;window.StartPosition=FormStartPosition.Manual;window.Location=new Point(-5000,-5000);
             window.Show();Application.DoEvents();
             for(int i=0;i<window.pages.Count;i++){
@@ -172,7 +172,7 @@ internal sealed partial class Tools {
         }
         SetMode("offline",false);
         using(var offline=new Tools(root,new string[0],true)){
-            Test(offline.pages.Count==8 && offline.pages[offline.nav.SelectedIndex]=="commands","offline command page");
+            Test(offline.pages.Count==9 && offline.pages[offline.nav.SelectedIndex]=="commands","offline command page");
         }
         File.WriteAllText(Config,"tools=\nmode=manual\nhistory=1\n");
         Reject(()=>new Tools(root,new string[0],false),"all disabled");

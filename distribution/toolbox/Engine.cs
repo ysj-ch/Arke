@@ -23,7 +23,7 @@ internal sealed partial class Tools : Form {
     }
     internal static bool Manual {get{return Build.Max==2 && Read("mode")=="manual";}}
     internal static bool IsEnabled(string key) {
-        return Catalog.Enabled(Read("tools")).Contains(key) && (key!="ssh" && key!="external" || Manual);
+        return Catalog.Enabled(Read("tools")).Contains(key) && (key!="ssh" && key!="external" && key!="remote" || Manual);
     }
     internal static bool History {get{return IsEnabled("commands") && Read("history")=="1";}}
     internal static void Check(bool condition,string message) {

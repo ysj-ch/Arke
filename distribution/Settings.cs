@@ -44,21 +44,79 @@ internal static partial class ArkeDistribution {
         Directory.CreateDirectory(dest);
         using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("payload"))
         using(var zip=new ZipArchive(stream,ZipArchiveMode.Read)){
-            foreach(string name in new[]{"arke.exe","ArkeSettings.exe","ArkeTools.exe","LICENSE","NOTICE","README.zh-CN.md","Firewall.ps1"}){
+            var files=new List<string>{"arke.exe","ArkeSettings.exe","ArkeTools.exe","LICENSE","NOTICE","README.zh-CN.md","Firewall.ps1","Serial.pkg"};
+            if(Parts.RemoteHash.Length>0)files.Add("Remote.pkg");
+            foreach(string name in files){
                 zip.GetEntry(name).ExtractToFile(Path.Combine(dest,name));
             }
         }
+        Require(Hash(Path.Combine(dest,"Serial.pkg"))==Parts.SerialHash,"串口组件校验失败");
+        if(Parts.RemoteHash.Length>0)Require(Hash(Path.Combine(dest,"Remote.pkg"))==Parts.RemoteHash,"远程组件校验失败");
         if(Hash(Path.Combine(dest,"ArkeTools.exe"))!=ToolsBuild.Sha)throw new InvalidDataException("工具箱校验失败");
         if(Hash(Path.Combine(dest,"arke.exe"))!=Build.Sha)throw new InvalidDataException("应用校验失败");
         File.Copy(Path.Combine(dest,"arke.exe"),Path.Combine(dest,"ArkeShell.exe"));
     }
     static void CheckToolsClosed() {
-        foreach(var p in Process.GetProcessesByName("ArkeTools"))using(p) {
+        foreach(var process in new[]{"ArkeTools","ArkeRemote","ArkeSerial"})
+        foreach(var p in Process.GetProcessesByName(process))using(p) {
             string name=null;
             try{name=p.MainModule.FileName;}catch{}
-            if(String.Equals(name,Path.Combine(App,"ArkeTools.exe"),StringComparison.OrdinalIgnoreCase))
-                throw new IOException("请先关闭 Arke 工具箱，再继续。");
+            if(name!=null && name.StartsWith(App+"\\",StringComparison.OrdinalIgnoreCase))
+                throw new IOException("请先关闭 Arke 工具箱、远程工作台和串口终端，再继续。");
         }
+    }
+    // Only replace files named in this build's manifest. No recursive cleanup of a user directory.
+    static void Components(string data,Action<string,string> put) {
+        var lines=data.Split('\n');
+        var enabled=Catalog.Enabled((lines.FirstOrDefault(x=>x.StartsWith("tools=",StringComparison.Ordinal))??"tools=").Substring(6));
+        foreach(var id in new[]{"Serial","Remote"}){
+            bool remote=id=="Remote";
+            bool active=enabled.Contains(id.ToLowerInvariant()) && (!remote || (Catalog.CanRemote && lines.Contains("mode=manual")));
+            var folder=Path.Combine(App,id);
+            var names=remote?Parts.RemoteFiles:Parts.SerialFiles;
+            if(Directory.Exists(folder) && (File.GetAttributes(folder)&FileAttributes.ReparsePoint)!=0)
+                throw new IOException("组件目录不能是链接。");
+            if(!active){
+                foreach(string file in names){
+                    var path=Path.Combine(folder,file);
+                    if(File.Exists(path))put(null,path);
+                }
+                continue;
+            }
+            var source=Path.Combine(App,id+".pkg");
+            if(Hash(source)!=(remote?Parts.RemoteHash:Parts.SerialHash))throw new InvalidDataException("可选组件文件校验失败，请重新安装。");
+            Directory.CreateDirectory(folder);
+            using(var archive=ZipFile.OpenRead(source)){
+                foreach(var name in names){
+                    var target=Path.Combine(folder,name);
+                    var temp=Path.Combine(folder,Guid.NewGuid().ToString("N")+".stage");
+                    try{archive.GetEntry(name).ExtractToFile(temp);put(temp,target);}
+                    finally{if(File.Exists(temp))File.Delete(temp);}
+                }
+            }
+        }
+    }
+    static void Configure(string data){
+        CheckToolsClosed();StopGracefully();
+        var actions=new List<Action>();
+        var backups=new List<string>();
+        try{
+            Components(data,(src,to)=>{
+                var partial=to+"."+Guid.NewGuid().ToString("N")+".old";
+                if(File.Exists(to)){
+                    if((File.GetAttributes(to)&FileAttributes.ReparsePoint)!=0)throw new IOException("组件文件不能是链接。");
+                    File.Move(to,partial);backups.Add(partial);
+                }
+                actions.Add(()=>{if(File.Exists(to))File.Delete(to);if(File.Exists(partial))File.Move(partial,to);});
+                if(src!=null)File.Copy(src,to);
+            });
+            Atomic(Config,data);
+        }catch{
+            actions.Reverse();
+            foreach(var undo in actions)try{undo();}catch(Exception e){Log(e.Message);}
+            throw;
+        }
+        foreach(var file in backups)try{File.Delete(file);}catch(Exception ex){Log(ex.Message);}
     }
     static void Install(string policy,string integration,bool desktop) {
         CheckToolsClosed();
@@ -78,13 +136,17 @@ internal static partial class ArkeDistribution {
             var changed=new List<string>();
             Action<string,string> replace=(src,to)=>{
                 string old=Path.Combine(rollback,changed.Count.ToString());
+                if(File.Exists(to) && (File.GetAttributes(to)&FileAttributes.ReparsePoint)!=0)throw new IOException("目标文件不能是链接。");
                 if(File.Exists(to)) File.Copy(to,old);
                 changed.Add(to);
-                File.Copy(src,to,true);
+                if(src==null)File.Delete(to);else File.Copy(src,to,true);
             };
             try{
                 Directory.CreateDirectory(App);
                 foreach(string file in Directory.GetFiles(stage))replace(file,Path.Combine(App,Path.GetFileName(file)));
+                string oldRemote=Path.Combine(App,"Remote.pkg");
+                if(!Catalog.CanRemote && File.Exists(oldRemote))replace(null,oldRemote);
+                Components(policy,replace);
                 replace(SettingsExe,Guard);replace(SettingsExe,Tools);replace(Exe,Backup);
                 if(Hash(Path.Combine(App,"ArkeTools.exe"))!=ToolsBuild.Sha || Hash(Exe)!=Build.Sha || Hash(Backup)!=Build.Sha || Hash(Path.Combine(App,"ArkeShell.exe"))!=Build.Sha)throw new IOException("安装校验失败");
                 foreach(string lnk in new[]{Entry,Preferences,RestoreLink,desktop?DesktopLink:null}){
@@ -125,7 +187,8 @@ internal static partial class ArkeDistribution {
         foreach(string link in new[]{Entry,Preferences,RestoreLink,DesktopLink}){
             if(File.Exists(link) && new[]{Exe,SettingsExe,Tools}.Contains((string)ws.CreateShortcut(link).TargetPath,StringComparer.OrdinalIgnoreCase))File.Delete(link);
         }
-        foreach(string f in new[]{Guard,Backup,Exe,SettingsExe,Config,Path.Combine(App,"ArkeTools.exe"),Path.Combine(App,"ArkeShell.exe"),Path.Combine(App,"integration.once"),Path.Combine(App,"LICENSE"),Path.Combine(App,"NOTICE"),Path.Combine(App,"README.zh-CN.md"),Path.Combine(App,"Firewall.ps1")}){
+        Components("",(src,to)=>File.Delete(to));
+        foreach(string f in new[]{Path.Combine(App,"Serial.pkg"),Path.Combine(App,"Remote.pkg"),Guard,Backup,Exe,SettingsExe,Config,Path.Combine(App,"ArkeTools.exe"),Path.Combine(App,"ArkeShell.exe"),Path.Combine(App,"integration.once"),Path.Combine(App,"LICENSE"),Path.Combine(App,"NOTICE"),Path.Combine(App,"README.zh-CN.md"),Path.Combine(App,"Firewall.ps1")}){
             if(File.Exists(f))File.Delete(f);
         }
         Registry.CurrentUser.DeleteSubKey(UninstallKey,false);
@@ -198,7 +261,7 @@ internal static partial class ArkeDistribution {
                     save.Enabled=false;f.UseWaitCursor=true;f.Refresh();
                     string data=Options(modes.SelectedIndex,ranges.Text,api.Checked,warm.Checked,admin.Checked)+Catalog.Options(features,history);
                     if(setup) Install(data,keep.Checked?"keep":folders.Checked?(keys.Checked?"win-e":"folders"):"off",desktop.Checked);
-                    else {CheckToolsClosed();StopGracefully();Atomic(Config,data);}
+                    else Configure(data);
                     Run(Exe,"");f.Close();
                 }catch(Exception ex){MessageBox.Show(ex.Message,"Arke");}
                 finally{save.Enabled=true;f.UseWaitCursor=false;}
@@ -236,6 +299,7 @@ internal static partial class ArkeDistribution {
         Require(Catalog.Options("search",true).Contains("history=0"),"history without commands");
         Require(Catalog.Options("commands",true).Contains("history=1"),"history opt-in");
         Atomic(cfg,Options(Build.Default,Defaults,true,false,false)+Catalog.Options(Catalog.Defaults,false));
+        Require(!File.Exists(Path.Combine(dest,"Remote","ArkeRemote.exe")) && !File.Exists(Path.Combine(dest,"Serial","ArkeSerial.exe")),"组件应按需安装");
         File.WriteAllText(Path.Combine(dest,"verified.txt"),"Policy, extraction, checksum, command quoting and recovery thresholds passed.");
     }
     [STAThread]

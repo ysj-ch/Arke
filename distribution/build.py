@@ -13,7 +13,7 @@ args=p.parse_args()
 maximum=MODES.index(args.network_max)
 default=MODES.index(args.network_default or args.network_max)
 if default>maximum:p.error('network default exceeds package maximum')
-version='0.13.2-ysj.2'
+version='0.13.2-ysj.3'
 dest=Path('target/distribution')
 dest.mkdir(exist_ok=True,parents=True)
 result=Path('dist/ysj')
@@ -38,6 +38,9 @@ if not args.compile_ui:
 csc=Path(os.environ['WINDIR'])/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 build=dest/'Build.cs'
 build.write_text('static class Build { public const int Max=%d,Default=%d; public const string Version="%s",Sha="%s"; }'%(maximum,default,version,digest(app) if not args.compile_ui else 'test'),encoding='utf8')
+from build_remote import components
+optional,manifest=components(dest,csc,maximum)
+build.write_text(build.read_text('utf8')+'\n'+manifest,encoding='utf8')
 helper=dest/'ArkeTools.exe'
 catalog=Path('distribution/Catalog.cs')
 run(csc,'/nologo','/utf8output','/target:winexe','/platform:x64','/optimize+','/codepage:65001','/r:System.Security.dll','/out:'+str(helper),catalog,build,*sorted(Path('distribution/toolbox').glob('*.cs')))
@@ -51,7 +54,7 @@ if args.compile_ui:
     raise SystemExit()
 payload=dest/'payload.zip'
 with zipfile.ZipFile(payload,'w',zipfile.ZIP_DEFLATED,compresslevel=6) as z:
-    for path in [app,tools,helper,Path('LICENSE'),Path('NOTICE'),Path('distribution/README.zh-CN.md'),Path('distribution/Firewall.ps1')]:
+    for path in [app,tools,helper,*optional,Path('LICENSE'),Path('NOTICE'),Path('distribution/README.zh-CN.md'),Path('distribution/Firewall.ps1')]:
         z.write(path,path.name)
 suffix=args.network_max if maximum==default else args.network_max+'-default-'+MODES[default]
 setup=result/f'Arke-{version}-x64-{suffix}-setup.exe'

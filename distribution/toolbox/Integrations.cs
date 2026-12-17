@@ -92,6 +92,20 @@ internal sealed partial class Tools {
         Check(destination.Length<=255 && Regex.IsMatch(destination,@"\A(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9][a-zA-Z0-9_.-]*\z"),"请输入主机名、IPv4 或 用户名@主机。");
         return (sftp?"-P ":"-p ")+n+" "+Quote(destination);
     }
+    void OptionalPage(bool remote){
+        help.Text=remote?"多标签 SSH 终端和双栏 SFTP。每次连接均需主动登录。仅连接你有权使用的主机。":"串口工具独立运行，选择设备后才打开。支持 UTF-8、HEX 及日志。";
+        string folder=remote?"Remote":"Serial";
+        var button=ActionButton(remote?"打开远程工作台":"打开串口终端",()=>{
+            if(remote)ThirdParty();
+            Check(IsEnabled(remote?"remote":"serial"),"此组件当前未启用。");
+            string app=Path.Combine(Base,folder,"Arke"+folder+".exe");
+            Check(File.Exists(app),"未安装组件，请在网络与隐私设置中重新选择。");
+            Launch(app,remote?Quote(dir):"",Base);
+        },true);
+        ShowReport(new Report("启动后可独立关闭工具箱。"){
+            Details=remote?"1   新建连接，选择收藏或输入主机和端口。\n\n2   从可信渠道核对首次连接指纹。\n\n3   左栏是本机，右栏是服务器，可选择或拖放文件。\n\n4   下方提供终端、任务历史及 Linux 资源页。":"打开前核对串口号、波特率和校验位。\n\n默认 115200 / 8N1，关闭硬件流控、DTR 和 RTS。日志保存在你指定的本地文件中。"
+        });
+    }
     void SshPage(){
         help.Text="通过 Windows OpenSSH 打开独立终端。目标可以是外网。密码、密钥和远程命令不在此处保存。";
         var dest=Input(300,"");var port=Input(85,"22");

@@ -90,6 +90,8 @@ internal sealed partial class Tools {
             case "workspaces":WorkspacePage();break;
             case "external":ExternalPage();break;
             case "ssh":SshPage();break;
+            case "remote":OptionalPage(true);break;
+            case "serial":OptionalPage(false);break;
         }
     }
     void Safe(Action work) {try{work();}catch(Exception e){status.Text=e.Message;}}

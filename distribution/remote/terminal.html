@@ -1,0 +1,26 @@
+<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'none'; img-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; script-src 'nonce-arkelocal'">
+<style>/*css*/
+html,body,#terminal{height:100%;width:100%;margin:0;background:#101b2c;overflow:hidden}
+#terminal{box-sizing:border-box;padding:8px 10px}</style></head><body><div id="terminal"></div>
+<script nonce="arkelocal">/*xterm*/
+</script><script nonce="arkelocal">/*addon-fit*/
+</script><script nonce="arkelocal">
+'use strict';
+const bridge=window.chrome.webview, send=s=>bridge.postMessage(s);
+const term=new Terminal({cursorBlink:true,scrollback:3500,allowProposedApi:false,allowTransparency:false,allowWindowManipulation:false,
+  fontFamily:'Consolas, monospace',fontSize:14,theme:{background:'#101b2c',foreground:'#e2eaf4',cursor:'#85e2ce',selectionBackground:'#385d88'}});
+const fit=new FitAddon.FitAddon();term.loadAddon(fit);
+term.open(document.getElementById('terminal'));
+for(const id of [0,1,2,8,9,52,777,1337])term.parser.registerOscHandler(id,()=>true);
+term.parser.registerOscHandler(7,data=>{if(data.length<=3200 && data.startsWith('file://'))send('P'+data);return true});
+term.onData(s=>{if(s.length<=16384)send('K'+s)});
+term.onResize(d=>send('Z'+d.cols+','+d.rows));
+let resize;new ResizeObserver(()=>{clearTimeout(resize);resize=setTimeout(()=>{if(document.body.clientHeight>50)fit.fit()},120)}).observe(document.body);
+bridge.addEventListener('message',e=>{
+  if(e.data==='focus'){term.focus();return}
+  if(e.data[0]!=='B')return;
+  const data=Uint8Array.from(atob(e.data.substring(1)),c=>c.charCodeAt(0));term.write(data,()=>send('A'));
+});
+fit.fit();term.focus();send('R');
+</script></body></html>

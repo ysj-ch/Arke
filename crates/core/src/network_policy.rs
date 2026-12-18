@@ -32,6 +32,8 @@ pub struct Policy {
     pub admin: bool,
     /// Optional out-of-process tools, enabled in the installer.
     pub tools: bool,
+    /// SSH panel is both installed and permitted in this session.
+    pub remote_panel: bool,
     /// Only record successful address bar launches after explicit opt-in.
     pub command_history: bool,
     mapped: Option<fn(&Path) -> bool>,
@@ -105,6 +107,7 @@ impl Policy {
             warm: mode == Mode::Manual && get("warm") == "1",
             admin: get("admin") == "1",
             tools: !get("tools").is_empty(),
+            remote_panel: mode == Mode::Manual && get("tools").split(',').any(|t| t == "remote"),
             command_history: get("history") == "1"
                 && get("tools").split(',').any(|t| t == "commands"),
         }

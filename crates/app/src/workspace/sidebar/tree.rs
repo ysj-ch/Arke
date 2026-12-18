@@ -919,7 +919,24 @@ impl Sidebar {
             self.section_header(
                 SidebarSection::Network,
                 collapsed,
-                vec![map_drive_button(cx).into_any_element()],
+                {
+                    let mut buttons = vec![];
+                    if arke_core::network_policy::active().is_some_and(|p| p.remote_panel) {
+                        buttons.push(
+                            IconButton::new("ssh-servers", Icon::Terminal, "SSH · 服务器与终端")
+                                .size(IconButtonSize::Compact)
+                                .icon_color(theme::text_subtle())
+                                .into_div()
+                                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                    cx.emit(SidebarEvent::RemotePanel)
+                                }))
+                                .tooltip_below("SSH · 服务器与终端")
+                                .into_any_element(),
+                        );
+                    }
+                    buttons.push(map_drive_button(cx).into_any_element());
+                    buttons
+                },
                 cx,
             )
             .into_any_element(),

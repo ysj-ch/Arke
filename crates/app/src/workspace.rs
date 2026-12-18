@@ -29,6 +29,7 @@ use crate::theme::{self, UiFont as _};
 
 mod arrange;
 mod dialogs;
+mod dock;
 mod drag_watch;
 mod edit_layout;
 mod events;
@@ -102,6 +103,7 @@ actions!(
         /// A terminal in the current folder, as the menu's "Open in Terminal" with nothing
         /// selected (#632).
         OpenTerminal,
+        TogglePanel,
         LocalTools,
         DirectoryCommands,
         /// Ctrl+N: another Arke window, on the folder of this tab.
@@ -145,6 +147,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-t", OpenPalette, ctx),
         KeyBinding::new("ctrl-n", NewWindow, ctx),
         KeyBinding::new("ctrl-shift-p", OpenCommandPalette, ctx),
+        KeyBinding::new("alt-f12", TogglePanel, ctx),
         KeyBinding::new("ctrl-shift-j", LocalTools, ctx),
         KeyBinding::new("ctrl-shift-h", DirectoryCommands, ctx),
         KeyBinding::new("ctrl-w", CloseTab, ctx),
@@ -476,6 +479,7 @@ pub(crate) struct Workspace {
     /// notice.
     _redraw: Vec<Subscription>,
     last_viewport_width: gpui::Pixels,
+    dock: dock::Dock,
     /// What the window's title was last set to: it follows the active tab, so it's kept per
     /// window, not per pane.
     window_title: String,
@@ -706,6 +710,7 @@ impl Workspace {
             edit: None,
             _redraw: redraw,
             last_viewport_width: crate::theme::scaled_px(1200.),
+            dock: dock::Dock::default(),
             window_title: String::new(),
             shared_preview: None,
             content_keys: None,

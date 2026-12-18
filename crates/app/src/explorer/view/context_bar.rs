@@ -163,6 +163,15 @@ impl Explorer {
             .when(!self.query.is_empty() && !collapsed && !in_path, |d| {
                 d.child(Self::filter_clear(cx))
             })
+            .when(!collapsed && (active || focused) && width>theme::scaled_px(235.) && !self.on_remote()
+                && arke_core::network_policy::active().is_some_and(|p|p.tools),|d|{
+                d.child(div().id("indexed-search").flex_none().cursor_pointer()
+                    .bg(theme::signal_wash()).rounded(theme::r_8()).px(theme::s_6()).text_color(theme::signal())
+                    .child("快搜").tooltip_below("使用工具面板搜索 · Everything / ripgrep")
+                    .on_click(cx.listener(|_,_:&ClickEvent,_,cx|{
+                        cx.stop_propagation();cx.emit(crate::explorer::ExplorerEvent::DockPanel("search"));
+                    })))
+            })
             // Scope other than "this folder": show it on the right.
             .when(!collapsed && !in_path, |d| {
                 d.children(self.render_scope_chip(focused, false, cx))

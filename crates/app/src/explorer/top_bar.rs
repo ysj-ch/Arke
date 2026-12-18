@@ -640,6 +640,52 @@ impl Explorer {
             cx.listener(|this, _: &ClickEvent, w, cx| this.go_up(&GoUp, w, cx)),
         )
         .into_any_element();
+        let mut dock = Vec::new();
+        if arke_core::network_policy::active().is_some_and(|p| p.tools)
+            && !crate::layout::marks::on()
+        {
+            let wide = self.measured.paper_width > theme::scaled_px(540.);
+            dock.push(
+                super::ghost_button(
+                    "dock-terminal",
+                    Icon::Terminal,
+                    true,
+                    "终端 · Alt+F12",
+                    cx.listener(|_, _: &ClickEvent, _, cx| {
+                        cx.emit(ExplorerEvent::DockPanel("terminal"))
+                    }),
+                )
+                .into_any_element(),
+            );
+            if wide {
+                dock.push(
+                    super::ghost_button(
+                        "dock-tools",
+                        Icon::ViewGrid,
+                        true,
+                        "工具面板 · Ctrl+Shift+J",
+                        cx.listener(|_, _: &ClickEvent, _, cx| {
+                            cx.emit(ExplorerEvent::DockPanel("tools"))
+                        }),
+                    )
+                    .into_any_element(),
+                );
+            }
+            if self.measured.paper_width > theme::scaled_px(700.) && !self.on_remote() {
+                dock.push(
+                    super::ghost_button(
+                        "dock-search",
+                        Icon::Search,
+                        true,
+                        "快速搜索 · Everything / ripgrep",
+                        cx.listener(|_, _: &ClickEvent, _, cx| {
+                            cx.emit(ExplorerEvent::DockPanel("search"))
+                        }),
+                    )
+                    .into_any_element(),
+                );
+            }
+        }
         let info = match fold.selection {
             Some(layout) if selecting => self.render_selection_actions(layout, cx),
             _ => self.render_folder_actions(self.compact_bar(), cx),
@@ -691,6 +737,7 @@ impl Explorer {
                     .children(path_box.as_ref().map(|slot| measure(&slot.path)))
                     .child(path),
             )
+            .children(dock)
             .child(info)
             .child(super::view::buttons::vertical_divider())
             .child(view)

@@ -23,6 +23,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match event {
+            SidebarEvent::RemotePanel => {
+                self.panel_action("remote", &self.active_view().clone(), window, cx)
+            }
             SidebarEvent::Open { path, modifiers } => {
                 self.open_clicked(path.clone(), *modifiers, window, cx);
             }

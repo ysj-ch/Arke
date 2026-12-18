@@ -62,11 +62,11 @@ pub(crate) mod ops;
 mod paste_data;
 mod path_bar;
 mod path_edit;
-mod toolbox;
 pub(crate) mod photos;
 mod preview;
 mod refresh_flash;
 pub(crate) mod restore_undo;
+mod toolbox;
 #[cfg(test)]
 pub(crate) use refresh_flash::TINT as REFRESH_TINT;
 pub(crate) mod scope;
@@ -653,6 +653,7 @@ pub(crate) enum ViewMode {
 /// Events handled by the tab strip (`Workspace`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ExplorerEvent {
+    DockPanel(&'static str),
     OpenInNewTab {
         path: PathBuf,
         activate: bool,

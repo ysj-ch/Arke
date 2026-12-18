@@ -60,6 +60,7 @@ impl Render for Workspace {
         self.tab_layout.borrow_mut().clear();
         self.sync_locks(cx);
         self.sync_panes(cx);
+        self.panel_context(cx);
         self.settings_follow_navigation(cx);
         self.recycle_follow_navigation(cx);
         self.home_follow_navigation(cx);
@@ -131,11 +132,14 @@ impl Render for Workspace {
                 let view = this.active_view().clone();
                 view.update(cx, |e, _| e.open_terminal(&[]));
             }))
-            .on_action(cx.listener(|this, _: &super::LocalTools, _, cx| {
-                this.active_view().read(cx).tools_for_selection(false);
+            .on_action(cx.listener(|this, _: &super::TogglePanel, window, cx| {
+                this.panel_action("toggle",&this.active_view().clone(),window,cx);
             }))
-            .on_action(cx.listener(|this, _: &super::DirectoryCommands, _, cx| {
-                this.active_view().read(cx).tools_for_selection(true);
+            .on_action(cx.listener(|this, _: &super::LocalTools, window, cx| {
+                this.panel_action("tools",&this.active_view().clone(),window,cx);
+            }))
+            .on_action(cx.listener(|this, _: &super::DirectoryCommands, window, cx| {
+                this.panel_action("commands",&this.active_view().clone(),window,cx);
             }))
             .on_action(cx.listener(Self::new_window))
             .on_action(cx.listener(Self::toggle_sidebar))
@@ -447,6 +451,7 @@ impl Workspace {
                 .into_any_element(),
             None => content,
         };
+        let content = self.panel_wrap(content, window);
         // With nothing to show the sidebar's column isn't drawn (`theme::sidebar_gone`): the
         // window leaves the gap before the paper it leaves after it, its top a drag area as the
         // title row's.

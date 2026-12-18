@@ -35,8 +35,28 @@ pub(super) fn record(dir: &Path, line: &str) {
 }
 
 impl Explorer {
-    pub(crate) fn tools_for_selection(&self, history: bool) {
-        self.open_tools(&self.menu_targets(), history);
+    pub(crate) fn panel_peer(&self) -> Option<&Path> {
+        self.pane.peer.as_deref()
+    }
+    pub(crate) fn panel_selection(&self) -> (Vec<PathBuf>, String) {
+        let files = if self.selection.is_empty() || self.on_remote() {
+            Vec::new()
+        } else {
+            self.menu_targets()
+                .into_iter()
+                .take(32)
+                .map(|(p, _)| p)
+                .collect()
+        };
+        (files, self.query.chars().take(512).collect())
+    }
+    pub(crate) fn panel_obscured(&self) -> bool {
+        self.context_menu.open.is_some()
+    }
+    pub(crate) fn panel_notice(&self, notice: &str) {
+        let _ = self
+            .events_tx
+            .send(AppEvent::Notice(Err(notice.to_owned())));
     }
 
     pub(super) fn open_tools(&self, targets: &[(PathBuf, bool)], history: bool) {

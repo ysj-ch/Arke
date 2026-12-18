@@ -335,6 +335,26 @@ impl Explorer {
                 &mut entries,
                 vec![
                     MenuEntry::Separator,
+                    item("终端面板".to_owned(), None, MenuCommand::Panel("terminal")),
+                    if targets.iter().any(|(_, dir)| !*dir) {
+                        item("哈希与校验".to_owned(), None, MenuCommand::Panel("files"))
+                    } else {
+                        item(
+                            "工程与版本控制".to_owned(),
+                            None,
+                            MenuCommand::Panel("projects"),
+                        )
+                    },
+                    if targets.iter().any(|(_, dir)| !*dir) {
+                        item(
+                            "工程文件预览".to_owned(),
+                            None,
+                            MenuCommand::Panel("preview"),
+                        )
+                    } else {
+                        item("目录同步".to_owned(), None, MenuCommand::Panel("sync"))
+                    },
+                    item("磁盘分析".to_owned(), None, MenuCommand::Panel("disk")),
                     item(t!("cmd.local_tools"), None, MenuCommand::Toolbox),
                 ],
             );

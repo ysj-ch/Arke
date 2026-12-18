@@ -183,6 +183,7 @@ impl Workspace {
             return;
         };
         match event {
+            ExplorerEvent::DockPanel(kind) => self.panel_action(kind, source, window, cx),
             ExplorerEvent::OpenInNewTab { path, activate } => {
                 self.open_child_tab(tab_ix, path.clone(), *activate, window, cx);
             }

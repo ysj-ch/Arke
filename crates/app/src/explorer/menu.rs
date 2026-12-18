@@ -185,6 +185,7 @@ pub(crate) enum MenuCommand {
     /// Open in terminal (the selected folder, or the current one).
     OpenTerminal,
     Toolbox,
+    Panel(&'static str),
     /// Compress the selection into one zip.
     Compress,
     /// Move the selection into a new folder.
@@ -340,7 +341,7 @@ pub(crate) const fn glyph_for(command: MenuCommand) -> Option<Icon> {
         C::NewFolder | C::NewFolderIn | C::MoveToNewFolder => Icon::FolderPlus,
         C::Undo => Icon::Undo,
         C::Redo => Icon::Redo,
-        C::OpenTerminal | C::Toolbox => Icon::Terminal,
+        C::OpenTerminal | C::Toolbox | C::Panel(_) => Icon::Terminal,
         C::Compress => Icon::Zip,
         C::Refresh => Icon::Refresh,
         C::ViewDetails => Icon::ViewList,

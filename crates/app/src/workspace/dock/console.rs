@@ -307,13 +307,7 @@ impl Console {
             return;
         }
         let token = if kind == "PowerShell" {
-            format!(
-                "p{:x}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos()
-            )
+            term::prompt_token()
         } else {
             String::new()
         };

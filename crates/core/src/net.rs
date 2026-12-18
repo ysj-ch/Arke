@@ -274,6 +274,16 @@ pub fn tcp_reach_with(
     if !crate::network_policy::host_allowed(server) {
         return Reach::Down;
     }
+    // Local proxies can synthesize a result for reserved invalid names.
+    // Do not hand those names to a resolver or attempt a share connection.
+    if server
+        .trim_end_matches('.')
+        .rsplit('.')
+        .next()
+        .is_some_and(|s| s.eq_ignore_ascii_case("invalid"))
+    {
+        return Reach::NoSuchHost;
+    }
     // Name resolution can hang (NetBIOS/LLMNR), so it runs on another thread; past the budget we
     // report Unknown.
     let (tx, rx) = flume::bounded(1);
@@ -600,6 +610,16 @@ mod tests {
         };
         assert_eq!(quick(nowhere), Reach::NoSuchHost);
         assert_ne!(quick(here), Reach::NoSuchHost);
+    }
+
+    #[test]
+    fn invalid_suffix_never_uses_the_custom_resolver() {
+        for name in ["foo.INVALID.", "a.b.invalid"] {
+            assert_eq!(
+                tcp_reach_with(name, |_| Ok(vec![]), Duration::ZERO, Duration::ZERO),
+                Reach::NoSuchHost
+            );
+        }
     }
 
     #[test]

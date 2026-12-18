@@ -150,13 +150,17 @@ mod tests {
     #[test]
     fn layouts() {
         assert_eq!(Layout::decode(b"!!").mode, "bottom");
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("Panel/layout.json");
+        assert_eq!(Layout::decode(br#"{"mode":"other"}"#).mode, "bottom");
         for m in ["float", "bottom", "right"] {
             let a = Layout {
                 mode: m.into(),
                 right: 420,
                 ..Default::default()
             };
-            let l = Layout::decode(&serde_json::to_vec(&a).unwrap());
+            atomic(&file, &serde_json::to_vec(&a).unwrap()).unwrap();
+            let l = Layout::decode(&fs::read(&file).unwrap());
             assert_eq!(l.mode, m);
             assert_eq!(l.right, 420)
         }

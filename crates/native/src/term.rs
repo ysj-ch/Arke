@@ -53,17 +53,45 @@ pub fn safe_local(dir: &Path) -> Result<()> {
         let root = [u16::from(b[0]), 58, 92, 0];
         let ty = unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) };
         ensure!(matches!(ty, 2 | 3 | 6), "不支持网络映射盘");
-        for p in dir.ancestors() {
+        ensure!(
+            !dir.components()
+                .any(|part| matches!(part, std::path::Component::ParentDir)),
+            "路径含上级引用"
+        );
+        // Check the parent first, before looking through any reparse point.
+        for p in dir.ancestors().collect::<Vec<_>>().into_iter().rev() {
             ensure!(
-                p.file_name() != Some(std::ffi::OsStr::new(".."))
-                    && std::fs::symlink_metadata(p)?.file_attributes()
-                        & (0x400 | 0x1000 | 0x40000 | 0x400000)
-                        == 0,
+                std::fs::symlink_metadata(p)?.file_attributes()
+                    & (0x400 | 0x1000 | 0x40000 | 0x400000)
+                    == 0,
                 "跳过链接及脱机占位路径"
             );
         }
     }
     Ok(())
+}
+/// Marker for the local shell prompt. Disable follow if no random value is available.
+pub fn prompt_token() -> String {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Security::Cryptography::{
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+        };
+        let mut bytes = [0u8; 16];
+        // The system RNG writes exactly 16 bytes to the stack buffer.
+        if unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                bytes.as_mut_ptr(),
+                16,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        } == 0
+        {
+            return format!("p{:032x}", u128::from_ne_bytes(bytes));
+        }
+    }
+    String::new()
 }
 pub fn system_exe(rel: &str) -> PathBuf {
     #[cfg(windows)]
@@ -291,6 +319,13 @@ mod tests {
     use super::*;
     #[test]
     fn escapes() {
+        #[cfg(windows)]
+        {
+            let marker = prompt_token();
+            assert_eq!(marker.len(), 33);
+            assert_ne!(marker, prompt_token());
+            assert!(safe_local(std::path::Path::new(r"C:\Windows\..\Windows")).is_err());
+        }
         assert_eq!(
             powershell_path("A' B&").unwrap(),
             "Set-Location -LiteralPath 'A'' B&'"

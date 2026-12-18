@@ -1,70 +1,131 @@
-"""Build the Windows user installer and exercise its actual embedded payload."""
-import argparse,hashlib,os,subprocess,tempfile,zipfile
+"""Build the GPUI installer from the same Rust executable as the file manager."""
+from hashlib import sha256
 from pathlib import Path
-ROOT=Path(__file__).resolve().parents[1]
-os.chdir(ROOT)
-MODES=['offline','intranet','manual']
-p=argparse.ArgumentParser()
-p.add_argument('--network-max',choices=MODES,default='manual')
-p.add_argument('--network-default',choices=MODES)
-p.add_argument('--reuse',action='store_true',help='Repackage the verified matching release binary')
-p.add_argument('--compile-ui',action='store_true',help='Only compile the configuration UI')
-args=p.parse_args()
-maximum=MODES.index(args.network_max)
-default=MODES.index(args.network_default or args.network_max)
-if default>maximum:p.error('network default exceeds package maximum')
-version='0.13.2-ysj.4'
-dest=Path('target/distribution')
-dest.mkdir(exist_ok=True,parents=True)
-result=Path('dist/ysj')
-result.mkdir(exist_ok=True,parents=True)
-app=Path('target/release/arke.exe')
-def digest(path):return hashlib.sha256(path.read_bytes()).hexdigest().upper()
-def run(*args,**kwargs):return subprocess.run(args,check=True,**kwargs)
-if args.reuse and not Path('.git').exists():
-    p.error('A git checkout is required for --reuse. Rebuild a source archive without this option.')
-if not args.reuse and not args.compile_ui:
-    revision=run('git','rev-parse','--short=8','HEAD',capture_output=True,text=True).stdout.strip() if Path('.git').exists() else 'source'
-    env=dict(os.environ,ARKE_NETWORK_MAX=args.network_max,ARKE_COMMIT=revision,ARKE_RELEASES_REPO='',ARKE_VERSION=version)
-    run(Path.home()/'.cargo/bin/cargo.exe','build','--locked','--release','--bin','arke','-j','6',env=env)
-if not args.compile_ui:
-    status=run(app,'--network-status',capture_output=True,text=True,timeout=15).stdout
-    if 'max='+args.network_max+' ' not in status:raise RuntimeError('package ceiling mismatch: '+status)
-    revision=run(app,'--version',capture_output=True,text=True,timeout=15).stdout.strip()
-    if version not in revision:raise RuntimeError(revision)
-    print(revision,status,flush=True)
-    if args.reuse and subprocess.run(['git','diff','--quiet',revision.split('(')[-1].rstrip(')'),'--','crates/app','crates/core','crates/platform','crates/remote/src']).returncode:
-        raise RuntimeError('Release code is older than the checkout. Rebuild without --reuse.')
-csc=Path(os.environ['WINDIR'])/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
-build=dest/'Build.cs'
-build.write_text('static class Build { public const int Max=%d,Default=%d; public const string Version="%s",Sha="%s"; }'%(maximum,default,version,digest(app) if not args.compile_ui else 'test'),encoding='utf8')
-from build_remote import components
-optional,manifest=components(dest,csc,maximum)
-from build_panel import components as panel_components
-panel,extra=panel_components(maximum)
-manifest+=extra
-build.write_text(build.read_text('utf8')+'\n'+manifest,encoding='utf8')
-helper=dest/'ArkeTools.exe'
-catalog=Path('distribution/Catalog.cs')
-run(csc,'/nologo','/utf8output','/target:winexe','/platform:x64','/optimize+','/codepage:65001','/r:System.Security.dll','/out:'+str(helper),catalog,build,*sorted(Path('distribution/toolbox').glob('*.cs')))
-build.write_text(build.read_text('utf8')+'\nstatic class ToolsBuild { public const string Sha="'+digest(helper)+'"; }',encoding='utf8')
-def compile_cs(out,*flags):
-    run(csc,'/nologo','/utf8output','/target:winexe','/platform:x64','/optimize+','/codepage:65001','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll','/r:Microsoft.CSharp.dll','/out:'+str(out),*flags,Path('distribution/Guard.cs'),Path('distribution/Settings.cs'),catalog,build)
-tools=dest/'ArkeSettings.exe'
-compile_cs(tools)
-if args.compile_ui:
-    compile_cs(dest/'SetupTest.exe','/define:SETUP')
-    raise SystemExit()
-payload=dest/'payload.zip'
-with zipfile.ZipFile(payload,'w',zipfile.ZIP_DEFLATED,compresslevel=6) as z:
-    for path in [app,tools,helper,*optional,*panel,Path('LICENSE'),Path('NOTICE'),Path('distribution/README.zh-CN.md'),Path('distribution/Firewall.ps1')]:
-        z.write(path,path.name)
-suffix=args.network_max if maximum==default else args.network_max+'-default-'+MODES[default]
-setup=result/f'Arke-{version}-x64-{suffix}-setup.exe'
-compile_cs(setup,'/define:SETUP','/resource:'+str(payload)+',payload')
-with tempfile.TemporaryDirectory(dir=dest) as tmp:
-    check=Path(tmp)/'verify'
-    run(setup,'--verify',check.resolve(),timeout=120)
-    print((check/'verified.txt').read_text())
-setup.with_suffix('.exe.sha256').write_text(digest(setup)+'  '+setup.name+'\n',encoding='ascii')
-print(setup,digest(setup))
+import argparse
+import os
+import re
+import shutil
+import struct
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+VERSION = '0.13.2-ysj.5'
+MODES = ('offline', 'intranet', 'manual')
+MAGIC = b'ARKEN5!\n'
+
+
+def checked(*args, **kwargs):
+    return subprocess.run(args, check=True, cwd=ROOT, **kwargs)
+
+
+def output(*args):
+    return checked(*args, capture_output=True, encoding='utf8', timeout=30).stdout.strip()
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def validate_pe(data):
+    require(data[:2] == b'MZ', 'expected a Windows executable')
+    pe = struct.unpack_from('<I', data, 0x3c)[0]
+    require(data[pe:pe+6] == b'PE\0\0\x64\x86', 'expected AMD64')
+    header = pe + 24
+    require(struct.unpack_from('<H', data, header)[0] == 0x20b, 'expected PE32+')
+    require(struct.unpack_from('<II', data, header + 112 + 14 * 8) == (0, 0), 'unexpected CLR header')
+    require(data[-41:-33] != MAGIC, 'installer cannot wrap an installer')
+
+
+def package(data, default):
+    validate_pe(data)
+    head = data + MAGIC + bytes([MODES.index(default)])
+    return head + sha256(head).digest()
+
+
+def checksum(file):
+    with file.open('rb') as inp:
+        h = sha256()
+        for data in iter(lambda: inp.read(1024 * 1024), b''):
+            h.update(data)
+    return h.hexdigest().upper()
+
+
+def sidecar(file):
+    file.with_name(file.name + '.sha256').write_text(
+        f'{checksum(file)}  {file.name}\n', encoding='ascii', newline='\n')
+
+
+def validate(installer, destination, default, expected):
+    checked(installer, '--verify', destination, timeout=120)
+    require((destination / 'verified.txt').read_text('utf8') == f'{VERSION} {default}', 'wrong trailer')
+    root = destination / 'Arke-YSJ'
+    recovery = destination / 'Arke-YSJ-Recovery'
+    for binary in [root / 'arke.exe', root / 'ArkeSettings.exe', root / 'ArkeShell.exe',
+                   recovery / 'arke.exe', recovery / 'Restore.exe', recovery / 'Recovery.exe']:
+        require(checksum(binary) == expected, f'payload mismatch {binary}')
+    require(len(list(destination.rglob('*.exe'))) == 6, 'unlisted executable')
+    require(not list(destination.rglob('*.dll')), 'unlisted library')
+    for name, source in [('README.zh-CN.md', 'distribution/NATIVE.zh-CN.md'),
+                         ('LICENSE', 'LICENSE'), ('NOTICE', 'NOTICE')]:
+        require(checksum(root / name) == checksum(ROOT / source), name)
+    require((root / 'integration.once').read_bytes() == b'off', 'unexpected folder takeover')
+    cfg = (root / 'network.ini').read_text('utf8').splitlines()
+    require(len(cfg) == len(dict(row.split('=', 1) for row in cfg)), 'duplicate keys')
+    require({f'mode={default}', 'history=0', 'api=1', 'warm=0', 'admin=0',
+             'tools=search,files,preview,projects,disk,sync,workspaces,commands'} <= set(cfg), str(cfg))
+    for component in ['Remote', 'Serial']:
+        require(not (root / component / 'native.json').exists(), 'unexpected optional component')
+    return root
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--network-max', choices=MODES, default='manual')
+    p.add_argument('--network-default', choices=MODES)
+    p.add_argument('--reuse', action='store_true', help='Package a matching release build from this checkout')
+    args = p.parse_args()
+    maximum = args.network_max
+    default = args.network_default or maximum
+    if MODES.index(default) > MODES.index(maximum):
+        p.error('network default exceeds package maximum')
+    if args.reuse and not (ROOT / '.git').exists():
+        p.error('--reuse requires a checkout')
+    if not args.reuse:
+        revision = output('git', 'rev-parse', '--short=8', 'HEAD') if (ROOT / '.git').exists() else 'source'
+        env = dict(os.environ, ARKE_NETWORK_MAX=maximum, ARKE_COMMIT=revision,
+                   ARKE_RELEASES_REPO='', ARKE_VERSION=VERSION)
+        cargo = shutil.which('cargo') or Path.home() / '.cargo/bin/cargo.exe'
+        checked(cargo, 'build', '--locked', '--release', '--bin', 'arke', '-j', '6', env=env)
+    app = ROOT / 'target/release/arke.exe'
+    version = output(app, '--version')
+    require(version.startswith('arke ' + VERSION + ' ('), version)
+    status = output(app, '--network-status')
+    require('max=' + maximum + ' ' in status, status)
+    if args.reuse:
+        revision = version.rsplit('(', 1)[-1].rstrip(')')
+        require(re.fullmatch('[a-f0-9]{7,40}', revision), 'missing source revision')
+        paths = ('Cargo.toml', 'Cargo.lock', 'crates', 'third_party',
+                 'distribution/NATIVE.zh-CN.md', 'LICENSE', 'NOTICE', '.cargo')
+        checked('git', 'diff', '--quiet', revision, '--', *paths)
+        require(not output('git', 'ls-files', '--others', '--exclude-standard', '--', *paths),
+                'untracked build inputs')
+    data = app.read_bytes()
+    payload = package(data, default)
+    suffix = maximum if maximum == default else f'{maximum}-default-{default}'
+    name = f'Arke-{VERSION}-x64-{suffix}-setup.exe'
+    out = ROOT / 'dist/ysj' / name
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=ROOT / 'target') as tmp:
+        staged = Path(tmp) / name
+        staged.write_bytes(payload)
+        validate(staged, Path(tmp) / 'verified release', default, sha256(data).hexdigest().upper())
+        os.replace(staged, out)
+    sidecar(out)
+    print(version, status)
+    print(out, checksum(out), flush=True)
+
+
+if __name__ == '__main__':
+    main()

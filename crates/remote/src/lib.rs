@@ -44,3 +44,5 @@ pub mod wpd;
 pub use error::{HostKey, RemoteError, RemoteResult};
 pub use hub::{NoProgress, Remotes, RemotesConfig, TransferSink};
 pub use routing::RoutingFs;
+
+pub use sftp::Revision;

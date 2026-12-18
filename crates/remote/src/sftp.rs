@@ -103,6 +103,18 @@ pub(crate) struct SftpConn {
 }
 
 impl SftpConn {
+    pub(crate) async fn terminal(&self) -> RemoteResult<russh::Channel<russh::client::Msg>> {
+        let ch = self
+            .handle
+            .channel_open_session()
+            .await
+            .map_err(ssh_error)?;
+        ch.request_pty(true, "xterm-256color", 92, 16, 0, 0, &[])
+            .await
+            .map_err(ssh_error)?;
+        ch.request_shell(true).await.map_err(ssh_error)?;
+        Ok(ch)
+    }
     /// Whether the SSH connection is gone (reconnect before the next request).
     pub(crate) fn is_closed(&self) -> bool {
         self.handle.is_closed()
@@ -123,6 +135,16 @@ pub(crate) async fn connect(
 ) -> RemoteResult<SftpConn> {
     let user = url.user.clone().ok_or(RemoteError::NeedsLogin)?;
     let host = url.host.clone();
+    // A resolver or VPN may synthesize addresses for reserved invalid names.
+    // Reject these before DNS or an outbound connection.
+    if host
+        .trim_end_matches('.')
+        .rsplit('.')
+        .next()
+        .is_some_and(|s| s.eq_ignore_ascii_case("invalid"))
+    {
+        return Err(RemoteError::NoSuchHost(host));
+    }
     if !arke_core::network_policy::host_allowed(&host) {
         return Err(RemoteError::Denied);
     }
@@ -500,4 +522,130 @@ pub(crate) async fn read_chunk(
     buf: &mut [u8],
 ) -> RemoteResult<usize> {
     file.read(buf).await.map_err(lost)
+}
+
+/// Owner, group and mode are checked again before replacing an edited copy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Revision {
+    bytes: Vec<u8>,
+    permissions: u32,
+    owner: u32,
+    group: u32,
+}
+impl Revision {
+    /// Original bytes to seed the temporary editing copy.
+    pub fn contents(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+impl SftpConn {
+    pub(crate) async fn revision(&self, path: &str) -> RemoteResult<Revision> {
+        let info = self.sftp.symlink_metadata(path).await.map_err(sftp_error)?;
+        if !info.file_type().is_file() || info.size.unwrap_or(u64::MAX) > 2 * 1024 * 1024 {
+            return Err(RemoteError::Denied);
+        }
+        let permissions = info.permissions.ok_or(RemoteError::Denied)? & 0o7777;
+        if permissions & 0o7000 != 0 {
+            return Err(RemoteError::Denied);
+        }
+        let bytes = self.read_head(path, 2 * 1024 * 1024 + 1).await?;
+        if bytes.len() > 2 * 1024 * 1024
+            || bytes.contains(&0)
+            || std::str::from_utf8(&bytes).is_err()
+        {
+            return Err(RemoteError::Denied);
+        }
+        Ok(Revision {
+            bytes,
+            permissions,
+            owner: info.uid.ok_or(RemoteError::Denied)?,
+            group: info.gid.ok_or(RemoteError::Denied)?,
+        })
+    }
+    pub(crate) async fn replace_revision(
+        &self,
+        path: &str,
+        base: &Revision,
+        content: &[u8],
+    ) -> RemoteResult<()> {
+        use russh_sftp::protocol::{FileAttributes, OpenFlags, Packet, StatusCode};
+        if content.len() > 2 * 1024 * 1024
+            || content.contains(&0)
+            || std::str::from_utf8(content).is_err()
+        {
+            return Err(RemoteError::Denied);
+        }
+        if &self.revision(path).await? != base {
+            return Err(RemoteError::Exists);
+        }
+        let channel = self
+            .handle
+            .channel_open_session()
+            .await
+            .map_err(ssh_error)?;
+        channel
+            .request_subsystem(true, "sftp")
+            .await
+            .map_err(ssh_error)?;
+        let raw = russh_sftp::client::RawSftpSession::new(channel.into_stream());
+        raw.set_timeout(15);
+        let version = raw.init().await.map_err(sftp_error)?;
+        let extension = "posix-rename@openssh.com";
+        if !version.extensions.get(extension).is_some_and(|s| s == "1") {
+            return Err(RemoteError::Denied);
+        }
+        let mut rnd = [0; 16];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut rnd)
+            .map_err(|_| RemoteError::Denied)?;
+        let tmp = format!(
+            "{}/.arke-{:032x}.part",
+            path.rsplit_once('/').ok_or(RemoteError::Denied)?.0,
+            u128::from_le_bytes(rnd)
+        );
+        let mut attr = FileAttributes::empty();
+        attr.permissions = Some(0o600);
+        let mut file = self
+            .sftp
+            .open_with_flags_and_attributes(
+                tmp.clone(),
+                OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE,
+                attr,
+            )
+            .await
+            .map_err(sftp_error)?;
+        let outcome = async {
+            write_chunk(&mut file, content).await?;
+            finish(file).await?;
+            let mut meta = FileAttributes::empty();
+            meta.permissions = Some(base.permissions);
+            self.sftp
+                .set_metadata(&tmp, meta)
+                .await
+                .map_err(sftp_error)?;
+            let check = self.revision(&tmp).await?;
+            if check.bytes != content
+                || check.permissions != base.permissions
+                || check.owner != base.owner
+                || check.group != base.group
+                || &self.revision(path).await? != base
+            {
+                return Err(RemoteError::Exists);
+            }
+            let mut payload = vec![];
+            for part in [tmp.as_str(), path] {
+                payload.extend((part.len() as u32).to_be_bytes());
+                payload.extend(part.as_bytes())
+            }
+            match raw.extended(extension, payload).await.map_err(sftp_error)? {
+                Packet::Status(s) if s.status_code == StatusCode::Ok => Ok(()),
+                _ => Err(RemoteError::Denied),
+            }
+        }
+        .await;
+        if outcome.is_err() {
+            let _ = self.remove_file(&tmp).await;
+        }
+        let _ = raw.close_session();
+        outcome
+    }
 }

@@ -30,7 +30,9 @@ pub struct Policy {
     pub warm: bool,
     /// Administrator application integration.
     pub admin: bool,
-    /// Optional out-of-process tools, enabled in the installer.
+    /// Display local usage information in the status row.
+    pub resources: bool,
+    /// Optional native tools, enabled in the installer.
     pub tools: bool,
     /// SSH panel is both installed and permitted in this session.
     pub remote_panel: bool,
@@ -85,8 +87,18 @@ impl Policy {
         let get = |key: &str| {
             data.lines()
                 .filter_map(|s| s.split_once('='))
-                .find(|(k, _)| *k == key)
-                .map_or("", |(_, v)| v.trim())
+                .filter(|(k, _)| *k == key)
+                .map(|(_, v)| v.trim())
+                .try_fold(None, |previous, v| {
+                    if previous.is_some() {
+                        Err(())
+                    } else {
+                        Ok(Some(v))
+                    }
+                })
+                .ok()
+                .flatten()
+                .unwrap_or("")
         };
         let mode = Mode::parse(get("mode")).min(Mode::parse(max));
         let networks = get("trusted")
@@ -106,6 +118,7 @@ impl Policy {
             api: get("api") == "1",
             warm: mode == Mode::Manual && get("warm") == "1",
             admin: get("admin") == "1",
+            resources: get("tools").split(',').any(|t| t == "resource"),
             tools: !get("tools").is_empty(),
             remote_panel: mode == Mode::Manual && get("tools").split(',').any(|t| t == "remote"),
             command_history: get("history") == "1"

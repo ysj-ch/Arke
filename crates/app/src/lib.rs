@@ -202,6 +202,12 @@ pub fn run() -> std::process::ExitCode {
     }
     text_input::set_edit_labels(edit_label);
     let args = text_args();
+    #[cfg(windows)]
+    if option_env!("ARKE_NETWORK_MAX").is_some()
+        && let Some(code) = native_setup::entry(&args)
+    {
+        return code;
+    }
     if args.get(1).map(String::as_str) == Some("--network-status")
         && let Some(p) = arke_core::network_policy::active()
     {
@@ -723,3 +729,7 @@ fn app_main(mut args: Args) {
         }
     });
 }
+
+mod native_ui;
+#[cfg(windows)]
+use platform::native_setup;

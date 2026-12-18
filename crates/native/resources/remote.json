@@ -1,0 +1,1 @@
+{"SCons":"scons -j4","CMake":"cmake --build build","Make":"make -j4","Cargo":"cargo build","CTest":"ctest --test-dir build","Git":"git status -sb","Linux":"uptime; free -h; df -h .; cat /proc/net/dev"}

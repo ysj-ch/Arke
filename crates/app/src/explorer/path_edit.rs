@@ -158,6 +158,10 @@ impl Explorer {
         if self.path_bar.on_home() && text.trim().is_empty() {
             return;
         }
+        if text.trim() == ">" && arke_core::network_policy::active().is_some_and(|p| p.tools) {
+            cx.emit(super::ExplorerEvent::DockPanel("commands"));
+            return;
+        }
         if let Some(page) = self.typed_web_page(&text, cx) {
             crate::workspace::update_page::open_url(&page, cx);
             return;
@@ -267,6 +271,14 @@ impl Explorer {
     fn command_in_path_bar(&self, text: &str) -> Option<String> {
         // A path pasted from "Copy as path" comes in quotes; it's still a path.
         let text = arke_core::path::unquote(text);
+        if arke_core::network_policy::active().is_some() {
+            if self.on_remote() || !arke_native::enabled("commands", true) {
+                return None;
+            }
+            if let Some(cmd) = text.strip_prefix("> ") {
+                return Some(cmd.trim().to_owned());
+            }
+        }
         let first = text.split_whitespace().next()?;
         // A quoted first word is a full program path with spaces; run it as a command.
         let pathy = !first.starts_with('"')

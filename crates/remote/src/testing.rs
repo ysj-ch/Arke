@@ -53,6 +53,34 @@ impl russh::server::Handler for Ssh {
         Ok(())
     }
 
+    async fn pty_request(
+        &mut self,
+        id: ChannelId,
+        _: &str,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: &[(russh::Pty, u32)],
+        s: &mut Session,
+    ) -> Result<(), Self::Error> {
+        s.channel_success(id)?;
+        Ok(())
+    }
+    async fn shell_request(&mut self, id: ChannelId, s: &mut Session) -> Result<(), Self::Error> {
+        let mut ch = self.channels.remove(&id).unwrap();
+        s.channel_success(id)?;
+        tokio::spawn(async move {
+            let _ = ch.data_bytes(b"connected".to_vec()).await;
+            while let Some(msg) = ch.wait().await {
+                if let russh::ChannelMsg::Data { data } = msg {
+                    let _ = ch.data_bytes(data).await;
+                }
+            }
+        });
+        Ok(())
+    }
+
     async fn subsystem_request(
         &mut self,
         id: ChannelId,
@@ -122,7 +150,10 @@ impl Sftp {
 
 fn attrs(path: &Path) -> Result<FileAttributes, StatusCode> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| code(&e))?;
-    Ok(FileAttributes::from(&meta))
+    let mut a = FileAttributes::from(&meta);
+    a.uid = Some(123);
+    a.gid = Some(345);
+    Ok(a)
 }
 
 impl russh_sftp::server::Handler for Sftp {
@@ -133,7 +164,11 @@ impl russh_sftp::server::Handler for Sftp {
     }
 
     async fn init(&mut self, _: u32, _: HashMap<String, String>) -> Result<Version, Self::Error> {
-        Ok(Version::new())
+        let mut version = Version::new();
+        version
+            .extensions
+            .insert("posix-rename@openssh.com".to_string(), "1".to_string());
+        Ok(version)
     }
 
     async fn open(
@@ -148,6 +183,7 @@ impl russh_sftp::server::Handler for Sftp {
             .read(flags.contains(OpenFlags::READ))
             .write(flags.contains(OpenFlags::WRITE))
             .create(flags.contains(OpenFlags::CREATE))
+            .create_new(flags.contains(OpenFlags::EXCLUDE))
             .truncate(flags.contains(OpenFlags::TRUNCATE))
             .open(path)
             .map_err(|e| code(&e))?;
@@ -273,6 +309,35 @@ impl russh_sftp::server::Handler for Sftp {
         })
     }
 
+    async fn setstat(
+        &mut self,
+        id: u32,
+        _: String,
+        _: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        Ok(ok(id))
+    }
+    async fn extended(
+        &mut self,
+        id: u32,
+        request: String,
+        data: Vec<u8>,
+    ) -> Result<russh_sftp::protocol::Packet, Self::Error> {
+        if request != "posix-rename@openssh.com" {
+            return Err(StatusCode::OpUnsupported);
+        }
+        let mut p = data.as_slice();
+        let mut next = || -> Result<String, StatusCode> {
+            let mut len = [0; 4];
+            p.read_exact(&mut len).map_err(|_| StatusCode::BadMessage)?;
+            let (s, b) = p
+                .split_at_checked(u32::from_be_bytes(len) as usize)
+                .ok_or(StatusCode::BadMessage)?;
+            p = b;
+            String::from_utf8(s.to_vec()).map_err(|_| StatusCode::BadMessage)
+        };
+        self.rename(id, next()?, next()?).await.map(Into::into)
+    }
     async fn rename(
         &mut self,
         id: u32,

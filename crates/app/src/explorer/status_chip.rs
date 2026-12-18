@@ -127,7 +127,14 @@ impl Explorer {
         if self.failed.is_some() {
             return None;
         }
-        let (info, selection) = texts.unwrap_or_default();
+        let (mut info, selection) = texts.unwrap_or_default();
+        if arke_core::network_policy::active().is_some_and(|p| p.resources) {
+            let usage = arke_native::tools::usage();
+            if !usage.is_empty() {
+                info.push_str("   ·   ");
+                info.push_str(&usage);
+            }
+        }
         // A click on the count shows or hides the folder's size; the tooltip says so.
         let toggle = self.status_total_available().then(|| {
             (

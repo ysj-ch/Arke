@@ -350,3 +350,42 @@ fn a_download_sent_to_another_server_waits_to_be_allowed_over_winhttp() {
         "the sign-in went to the other server"
     );
 }
+
+#[test]
+fn terminal_reuses_authenticated_connection_and_stops_on_disconnect() {
+    let (root, _root) = temp_dir("terminal");
+    let (cache, _cache) = temp_dir("terminal-cache");
+    std::fs::write(root.join("notes.txt"), b"original").unwrap();
+    let port = serve(root, 9);
+    let hub = remotes(&cache);
+    let url = RemoteUrl::from_path(Path::new(&format!("sftp://{USER}@127.0.0.1:{port}/"))).unwrap();
+    let (tx, rx) = flume::bounded(10);
+    let (out, screen) = flume::bounded(10);
+    assert!(hub.terminal(&url, rx.clone(), out.clone()).is_err());
+    assert!(hub.live_terminal(&url, rx.clone(), out.clone()).is_err());
+    if let Err(RemoteError::HostKeyUnknown(key)) = hub.list(&url) {
+        hub.trust(&key).unwrap()
+    } else {
+        panic!("pin required")
+    }
+    hub.sign_in(&url, Some(PASSWORD.into()), false).unwrap();
+    hub.test_change(&url.with_path("/notes.txt")).unwrap();
+    let other = RemoteUrl {
+        user: Some("other".into()),
+        ..url.clone()
+    };
+    assert!(hub.live_terminal(&other, rx.clone(), out.clone()).is_err());
+    let h = hub.clone();
+    let dest = url.clone();
+    let worker = std::thread::spawn(move || h.live_terminal(&dest, rx, out));
+    let timeout = std::time::Duration::from_secs(6);
+    assert_eq!(screen.recv_timeout(timeout).unwrap(), b"connected");
+    tx.send((vec![], 110, 23)).unwrap();
+    tx.send((b"test bytes".to_vec(), 0, 0)).unwrap();
+    assert_eq!(screen.recv_timeout(timeout).unwrap(), b"test bytes");
+    assert!(hub.list(&url).is_ok());
+    hub.disconnect(&url);
+    assert!(screen.recv_timeout(timeout).is_err());
+    assert!(screen.is_disconnected());
+    worker.join().unwrap().unwrap();
+}

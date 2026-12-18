@@ -849,3 +849,135 @@ mod tests {
         assert!(!same_time(Some(t), None));
     }
 }
+
+// An interactive shell on the exact, previously authenticated SFTP connection.
+impl Remotes {
+    /// Never connects, retries login, or starts a command on behalf of a file path.
+    pub fn terminal(
+        &self,
+        url: &RemoteUrl,
+        rx: flume::Receiver<(Vec<u8>, u16, u16)>,
+        tx: flume::Sender<Vec<u8>>,
+    ) -> RemoteResult<()> {
+        if !arke_core::network_policy::active().is_some_and(|p| p.remote_panel) {
+            return Err(RemoteError::Denied);
+        }
+        self.live_terminal(url, rx, tx)
+    }
+    pub(crate) fn live_terminal(
+        &self,
+        url: &RemoteUrl,
+        rx: flume::Receiver<(Vec<u8>, u16, u16)>,
+        tx: flume::Sender<Vec<u8>>,
+    ) -> RemoteResult<()> {
+        use russh::ChannelMsg;
+        if url.scheme != Scheme::Sftp || !arke_core::network_policy::host_allowed(&url.host) {
+            return Err(RemoteError::Denied);
+        }
+        let slot = self
+            .conns
+            .lock()
+            .get(&url.origin())
+            .cloned()
+            .ok_or(RemoteError::LoginFailed)?;
+        self.block_on(async{
+            let conn=slot.lock().await.as_ref().filter(|c|!c.is_closed()).cloned().ok_or(RemoteError::LoginFailed)?;
+            let mut channel=timed(Duration::from_secs(12),conn.terminal()).await?;
+            let mut tick=tokio::time::interval(Duration::from_millis(650));
+            loop{
+                tokio::select!{
+                    _=tick.tick()=>{
+                        if rx.is_disconnected() || tx.is_disconnected() || !self.conns.lock().get(&url.origin()).is_some_and(|c|Arc::ptr_eq(c,&slot)){break}
+                    }
+                    msg=rx.recv_async()=>match msg{
+                        Ok((data,x,y))=>{
+                            let result=tokio::time::timeout(Duration::from_secs(8),async{
+                                if data.is_empty(){channel.window_change(u32::from(x),u32::from(y),0,0).await}
+                                else{channel.data_bytes(data).await}
+                            }).await;
+                            if !matches!(result,Ok(Ok(()))){return Err(RemoteError::Timeout)}
+                        }
+                        Err(_)=>break,
+                    },
+                    msg=channel.wait()=>match msg{
+                        Some(ChannelMsg::Data{data}|ChannelMsg::ExtendedData{data,..})=>{
+                            for piece in data.chunks(8192){if tx.send_async(piece.to_vec()).await.is_err(){return Ok(())}}
+                        },
+                        Some(ChannelMsg::Failure)=>return Err(RemoteError::Denied),
+                        None|Some(ChannelMsg::Eof|ChannelMsg::Close|ChannelMsg::ExitStatus{..})=>break,
+                        _=>()
+                    }
+                }
+            }
+            let _=tokio::time::timeout(Duration::from_secs(2),channel.close()).await;
+            Ok(())
+        })
+    }
+}
+
+impl Remotes {
+    /// Editing is restricted to existing authenticated SFTP sessions. Writes are never retried.
+    pub fn text_revision(&self, url: &RemoteUrl) -> RemoteResult<crate::Revision> {
+        if url.scheme != Scheme::Sftp
+            || !arke_core::network_policy::active().is_some_and(|p| p.remote_panel)
+        {
+            return Err(RemoteError::Denied);
+        }
+        self.block_on(timed(OP_TIMEOUT, async {
+            let conn = self
+                .slot(url)
+                .lock()
+                .await
+                .clone()
+                .ok_or(RemoteError::NeedsLogin)?;
+            conn.revision(&url.path).await
+        }))
+    }
+    /// Save a verified edit using the same live SFTP connection.
+    pub fn save_revision(
+        &self,
+        url: &RemoteUrl,
+        old: &crate::Revision,
+        data: &[u8],
+    ) -> RemoteResult<()> {
+        if url.scheme != Scheme::Sftp
+            || !arke_core::network_policy::active().is_some_and(|p| p.remote_panel)
+        {
+            return Err(RemoteError::Denied);
+        }
+        self.block_on(timed(OP_TIMEOUT, async {
+            let conn = self
+                .slot(url)
+                .lock()
+                .await
+                .clone()
+                .ok_or(RemoteError::NeedsLogin)?;
+            conn.replace_revision(&url.path, old, data).await
+        }))
+    }
+}
+
+#[cfg(test)]
+impl Remotes {
+    pub(crate) fn test_change(&self, url: &RemoteUrl) -> RemoteResult<()> {
+        self.block_on(async {
+            let conn = self.conn(url).await?;
+            let before = conn.revision(&url.path).await?;
+            conn.replace_revision(&url.path, &before, b"updated")
+                .await?;
+            assert!(
+                conn.replace_revision(&url.path, &before, b"overwrite")
+                    .await
+                    .is_err()
+            );
+            let read = conn.revision(&url.path).await?;
+            assert_eq!(read.contents(), b"updated");
+            assert!(
+                conn.replace_revision(&url.path, &read, &[0, 255])
+                    .await
+                    .is_err()
+            );
+            Ok(())
+        })
+    }
+}

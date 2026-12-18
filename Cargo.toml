@@ -6,6 +6,7 @@ members = [
     "crates/app",
     "crates/indexd",
     "crates/notes",
+    "crates/native",
     "crates/platform",
     "crates/remote",
     "crates/ui",

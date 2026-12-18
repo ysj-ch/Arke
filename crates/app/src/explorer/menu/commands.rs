@@ -201,7 +201,7 @@ impl Explorer {
                 });
             }
             C::OpenTerminal => self.open_terminal(&targets),
-            C::Toolbox => self.open_tools(&targets, false),
+            C::Toolbox => cx.emit(ExplorerEvent::DockPanel("tools")),
             C::Panel(key) => cx.emit(ExplorerEvent::DockPanel(key)),
             C::Compress => self.start_compress(&targets, cx),
             C::MoveToNewFolder => self.move_into_new_folder(cx),

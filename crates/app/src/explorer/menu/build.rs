@@ -330,14 +330,46 @@ impl Explorer {
         if row.is_some_and(|row| row.toggles_folded()) && self.pane.pair_toggles {
             add_rows(&mut entries, self.dual_toggle_items());
         }
+        if on_server
+            && arke_core::network_policy::active().is_some_and(|p| p.remote_panel)
+            && self
+                .current_path()
+                .and_then(arke_core::remote::RemoteUrl::from_path)
+                .is_some_and(|u| u.scheme == arke_core::remote::Scheme::Sftp)
+        {
+            let mut actions = vec![
+                MenuEntry::Separator,
+                item(
+                    crate::native_ui::l("terminal_here"),
+                    None,
+                    MenuCommand::Panel("terminal"),
+                ),
+            ];
+            if matches!(targets.as_slice(), [(_, false)]) {
+                actions.push(item(
+                    crate::native_ui::l("edit"),
+                    None,
+                    MenuCommand::Panel("edit"),
+                ))
+            }
+            add_rows(&mut entries, actions);
+        }
         if !on_server && arke_core::network_policy::active().is_some_and(|p| p.tools) {
             add_rows(
                 &mut entries,
                 vec![
                     MenuEntry::Separator,
-                    item(t!("dock.terminal").into_owned(), None, MenuCommand::Panel("terminal")),
+                    item(
+                        t!("dock.terminal").into_owned(),
+                        None,
+                        MenuCommand::Panel("terminal"),
+                    ),
                     if targets.iter().any(|(_, dir)| !*dir) {
-                        item(t!("dock.files").into_owned(), None, MenuCommand::Panel("files"))
+                        item(
+                            t!("dock.files").into_owned(),
+                            None,
+                            MenuCommand::Panel("files"),
+                        )
                     } else {
                         item(
                             t!("dock.projects").into_owned(),
@@ -352,9 +384,17 @@ impl Explorer {
                             MenuCommand::Panel("preview"),
                         )
                     } else {
-                        item(t!("dock.sync").into_owned(), None, MenuCommand::Panel("sync"))
+                        item(
+                            t!("dock.sync").into_owned(),
+                            None,
+                            MenuCommand::Panel("sync"),
+                        )
                     },
-                    item(t!("dock.disk").into_owned(), None, MenuCommand::Panel("disk")),
+                    item(
+                        t!("dock.disk").into_owned(),
+                        None,
+                        MenuCommand::Panel("disk"),
+                    ),
                     item(t!("cmd.local_tools"), None, MenuCommand::Toolbox),
                 ],
             );

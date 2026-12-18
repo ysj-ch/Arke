@@ -94,3 +94,6 @@ pub(crate) enum DropEffect {
     /// Shortcuts to them are made.
     Link,
 }
+
+#[cfg(windows)]
+pub(crate) use windows::native_setup;

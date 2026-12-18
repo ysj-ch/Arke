@@ -4080,3 +4080,5 @@ mod vmware_staging_tests {
         assert_eq!(bytes_under(&dir.path().join("not-yet")), 0);
     }
 }
+
+pub(crate) mod native_setup;

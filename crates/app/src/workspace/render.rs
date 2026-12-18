@@ -416,7 +416,16 @@ impl Workspace {
                             self.over_covered_pane(page, cx)
                         } else {
                             self.hand_start_clock(start_clock, cx);
-                            self.render_panes(window, cx)
+                            if let Some(sheet) = &self.dock.view {
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .child(sheet.clone())
+                                    .into_any_element()
+                            } else {
+                                self.render_panes(window, cx)
+                            }
                         }
                     }
                 },
@@ -451,7 +460,7 @@ impl Workspace {
                 .into_any_element(),
             None => content,
         };
-        let content = self.panel_wrap(content, window);
+        let content = self.panel_wrap(content, window, cx);
         // With nothing to show the sidebar's column isn't drawn (`theme::sidebar_gone`): the
         // window leaves the gap before the paper it leaves after it, its top a drag area as the
         // title row's.

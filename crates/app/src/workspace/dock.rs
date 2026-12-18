@@ -11,6 +11,7 @@ use std::{
 };
 
 use gpui::{AnyElement, Context, Entity, Pixels, Window, div, prelude::*, px};
+use rust_i18n::t;
 use serde_json::{Value, json};
 
 use super::Workspace;
@@ -162,7 +163,7 @@ impl Workspace {
                 Err(e) => {
                     log::warn!("panel unavailable: {e}");
                     view.read(cx)
-                        .panel_notice("终端面板未就绪，请在安装器中修复组件。");
+                        .panel_notice(&t!("error.tools_unavailable"));
                     return;
                 }
             }
@@ -184,7 +185,7 @@ impl Workspace {
             self.dock.shown = true;
             cx.notify();
         } else {
-            source.panel_notice("面板繁忙，请稍后再试。");
+            source.panel_notice(&t!("dock.busy"));
         }
     }
 

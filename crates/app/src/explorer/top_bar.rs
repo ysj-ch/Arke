@@ -650,7 +650,7 @@ impl Explorer {
                     "dock-terminal",
                     Icon::Terminal,
                     true,
-                    "终端 · Alt+F12",
+                    format!("{} · Alt+F12",t!("dock.terminal")),
                     cx.listener(|_, _: &ClickEvent, _, cx| {
                         cx.emit(ExplorerEvent::DockPanel("terminal"))
                     }),
@@ -663,7 +663,7 @@ impl Explorer {
                         "dock-tools",
                         Icon::ViewGrid,
                         true,
-                        "工具面板 · Ctrl+Shift+J",
+                        format!("{} · Ctrl+Shift+J",t!("cmd.local_tools")),
                         cx.listener(|_, _: &ClickEvent, _, cx| {
                             cx.emit(ExplorerEvent::DockPanel("tools"))
                         }),
@@ -677,7 +677,7 @@ impl Explorer {
                         "dock-search",
                         Icon::Search,
                         true,
-                        "快速搜索 · Everything / ripgrep",
+                        format!("{} · Everything / ripgrep",t!("dock.quick")),
                         cx.listener(|_, _: &ClickEvent, _, cx| {
                             cx.emit(ExplorerEvent::DockPanel("search"))
                         }),

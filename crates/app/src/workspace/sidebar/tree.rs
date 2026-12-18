@@ -923,14 +923,14 @@ impl Sidebar {
                     let mut buttons = vec![];
                     if arke_core::network_policy::active().is_some_and(|p| p.remote_panel) {
                         buttons.push(
-                            IconButton::new("ssh-servers", Icon::Terminal, "SSH · 服务器与终端")
+                            IconButton::new("ssh-servers", Icon::Terminal, t!("dock.ssh").into_owned())
                                 .size(IconButtonSize::Compact)
                                 .icon_color(theme::text_subtle())
                                 .into_div()
                                 .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                                     cx.emit(SidebarEvent::RemotePanel)
                                 }))
-                                .tooltip_below("SSH · 服务器与终端")
+                                .tooltip_below(t!("dock.ssh").into_owned())
                                 .into_any_element(),
                         );
                     }

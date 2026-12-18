@@ -17,10 +17,10 @@ internal static class Catalog {
         "磁盘分析  ·  大文件、重复文件、构建目录",
         "目录同步  ·  预览差异，仅复制缺少的文件",
         "工作区  ·  保存、恢复本地目录组",
-        "目录命令  ·  命令模板、终端、历史管理",
+        "本地终端与目录命令  ·  PowerShell、CMD、WSL、历史",
         "外部工具  ·  自定义程序与参数（仅手动联网模式）",
         "系统 SSH / SFTP  ·  独立 OpenSSH 窗口（手动模式）",
-        "远程工作台  ·  SSH 终端、SFTP、构建与监控（手动模式）",
+        "远程工作台  ·  内嵌 SSH、SFTP、构建与监控（手动模式）",
         "串口终端  ·  文本、HEX、时间戳、本地日志（可离线）"
     };
     internal const string Defaults="search,files,preview,projects,disk,sync,workspaces,commands";
@@ -50,7 +50,7 @@ internal static class Catalog {
             var cancel=new Button{Left=309,Top=470,Width=109,Height=40,Text="取消",DialogResult=DialogResult.Cancel};
             var clear=new Button{Left=21,Top=470,Width=116,Height=40,Text="全部关闭"};
             clear.Click+=(s,e)=>{for(int i=0;i<Keys.Length;i++)list.SetItemChecked(i,false);};
-            box.Controls.AddRange(new Control[]{new Label{Left=21,Top=15,Width=556,Height=28,Text="按需开启工具箱中的功能。可在安装后修改。"},list,history,hint,ok,cancel,clear});
+            box.Controls.AddRange(new Control[]{new Label{Left=21,Top=15,Width=556,Height=28,Text="地址栏终端或 Alt + F12 打开面板。可在安装后修改组件。"},list,history,hint,ok,cancel,clear});
             box.CancelButton=cancel;
             if(box.ShowDialog(owner)==DialogResult.OK) {
                 value=String.Join(",",list.CheckedIndices.Cast<int>().Select(i=>Keys[i]));

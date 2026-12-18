@@ -5,6 +5,9 @@ using System.Drawing;
 using System.Reflection;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+#if PANEL
+using Gate=PanelPolicy;
+#endif
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
@@ -18,6 +21,17 @@ internal sealed class Terminal : UserControl {
     internal bool Ready;
     internal event Action<string> DirectoryHint;
     internal event Action<string> Failure;
+    internal event Action<string> Shortcut;
+    internal event Action BecameReady;
+    internal void Theme(bool dark,int size){
+        if(!IsDisposed && Ready)web.CoreWebView2.PostWebMessageAsString((dark?"D":"L")+Math.Max(10,Math.Min(size,30)));
+    }
+    internal void EscapeToHost(bool enabled){
+        if(Ready&&!IsDisposed)web.CoreWebView2.PostWebMessageAsString(enabled?"escOn":"escOff");
+    }
+    internal void ActivateTerminal(){
+        if(!IsDisposed && Ready){web.Focus();web.CoreWebView2.PostWebMessageAsString("focus");}
+    }
     internal Terminal(Link value){
         link=value;BackColor=Color.FromArgb(16,27,44);Controls.Add(web);Controls.Add(info);info.BringToFront();
         timer.Tick+=(s,e)=>Drain();
@@ -70,7 +84,7 @@ internal sealed class Terminal : UserControl {
     }
     void Message(string msg){
         if(String.IsNullOrEmpty(msg)||msg.Length>16385)return;
-        if(msg=="R"){Ready=true;info.Visible=false;timer.Start();web.Focus();return;}
+        if(msg=="R"){Ready=true;info.Visible=false;timer.Start();if(Visible)web.Focus();BecameReady?.Invoke();return;}
         if(msg[0]=='Z'){
             var parts=msg.Substring(1).Split(',');
             if(parts.Length==2 && int.TryParse(parts[0],out var cols) && int.TryParse(parts[1],out var rows))link.Resize(cols,rows);
@@ -78,9 +92,21 @@ internal sealed class Terminal : UserControl {
         }
         if(!Ready)return;
         if(msg=="A"){if(waiting>0)waiting--;return;}
+        if(msg=="fold"||msg=="escape"){Shortcut?.Invoke(msg);return;}
+        if(msg[0]=='C' && ContainsFocus && msg.Length>1)Clipboard.SetText(msg.Substring(1));
+        if(msg[0]=='V' && ContainsFocus){
+            string clip=Clipboard.GetText();
+            if(clip.Length>16384 || clip.Any(c=>Char.IsControl(c) && c!='\t'&&c!='\r'&&c!='\n'))return;
+            if((clip.Contains("\r")||clip.Contains("\n"))&&MessageBox.Show(this,"粘贴包含换行的文本可能立即运行命令，继续吗？","Arke",MessageBoxButtons.OKCancel,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.OK)return;
+            link.Send(clip);return;
+        }
         if(msg[0]=='K')link.Send(msg.Substring(1));
         if(msg[0]=='P'){
+#if PANEL
+            var path=link.Hint(msg.Substring(1));
+#else
             var path=PathHint(msg.Substring(1),link.Profile.Host);
+#endif
             if(path!=null)DirectoryHint?.Invoke(path);
         }
     }

@@ -27,9 +27,9 @@ internal sealed class SerialDesk : Form {
     readonly ConcurrentQueue<byte[]> chunks=new ConcurrentQueue<byte[]>();
     int buffered;
     static ComboBox List(){return new ComboBox{Width=118,DropDownStyle=ComboBoxStyle.DropDownList};}
-    static bool Allowed(){
+    internal static bool Allowed(){
         try{
-            string root=Directory.GetParent(AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\')).FullName;
+            string root=Directory.GetParent(Path.GetDirectoryName(typeof(SerialDesk).Assembly.Location)).FullName;
             return File.ReadAllLines(Path.Combine(root,"network.ini")).Single(x=>x.StartsWith("tools=",StringComparison.Ordinal)).Substring(6).Split(',').Contains("serial");
         }catch(Exception){return false;}
     }
@@ -153,11 +153,18 @@ internal sealed class SerialDesk : Form {
             }
         }catch(Exception e){state.Text=e.Message;}
     }
-    protected override void Dispose(bool disposing){if(disposing){timer.Dispose();EndLog();}base.Dispose(disposing);}
+    protected override void Dispose(bool disposing){if(disposing){stopped=true;timer.Dispose();EndLog();var active=port;port=null;if(active!=null)Task.Run(()=>{try{active.Dispose();}catch{}});}base.Dispose(disposing);}
     [STAThread]static int Main(){
         if(!Allowed())return 3;
         Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
         try{using(var win=new SerialDesk())Application.Run(win);return 0;}
         catch(Exception ex){MessageBox.Show(ex.Message,"Arke 串口终端");return 1;}
+    }
+}
+
+public static class SerialExport {
+    public static Form Open(){
+        if(!SerialDesk.Allowed())throw new InvalidOperationException("串口组件已关闭。");
+        return new SerialDesk{TopLevel=false,MinimumSize=Size.Empty,FormBorderStyle=FormBorderStyle.None,Dock=DockStyle.Fill};
     }
 }

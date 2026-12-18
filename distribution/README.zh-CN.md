@@ -2,6 +2,23 @@
 
 本包基于 Koimsurai/Arke 0.13.2，采用 AGPL-3.0。定制源码随本版本的 source.zip 提供，分支为 fix/windows-local。需要 Windows x64 和本机 .NET Framework 4.8。使用当前账户安装，不替换桌面和任务栏，安装程序未签名。
 
+## 0.13.2-ysj.4 快速上手
+
+1. 在另一台电脑安装时，先退出旧版 Arke、工具箱和远程工作台。选择「手动联网模式」，点击「选择工具组件…」。保留「本地终端与目录命令」。需要内嵌 SSH 时再勾选「远程工作台」。新装默认关闭远程工作台和串口，升级时检查保留的旧选项。仅需要本地终端时无需勾选 SSH。
+2. 在文件夹的地址栏旁点终端图标，首次默认在底部打开 PowerShell。按 **Alt+F12** 收起或恢复已有面板。收起会保留会话及正在运行的任务。「×」关闭当前标签，「＋ 新建」可再开 PowerShell、CMD、已安装的 WSL 或可选组件。每个窗口最多 12 个标签，其中 SSH 最多 8 个。
+3. 点面板上显示「底部」「右侧」或「独立」的菜单，选择停靠底部、停靠右侧或独立窗口。也能拖动左上角的「终端」到窗口底边、右边或窗口外。拖动分隔线调节尺寸，独立窗口从下沿调整。展开后可还原。下次打开会记住上次保存的布局，丢失或损坏时回到底部。不会凭布局记录重新启动命令或登录服务器。
+4. 在文件区按 **Ctrl+Shift+J** 打开工具，**Ctrl+Shift+H** 查看目录命令。搜索框旁的「快搜」可带入关键词，需在面板执行查询。文件右键有相关操作。「工具 → 独立工具箱」仍可使用。需要用 Esc 将焦点交回文件区时，在布局菜单勾选「Esc 返回文件区」。
+5. 从网络栏或面板的 SSH 按钮连接服务器。打开 SFTP 目录后点击地址栏终端，会带入对应服务器、账户、端口和目录，或选择匹配的已打开会话。面板内有 SSH 终端、SFTP 文件、任务与历史、Linux 资源和任务记录。在 SFTP 位置使用 Ctrl+Shift+J 或 Ctrl+Shift+H 可进入对应会话。WebDAV 目录不提供 SSH 终端。
+6. 改组件、联网方式或升级前，请先完成传输和命令，点布局菜单的「退出面板进程」，或关闭对应 Arke 窗口。仅收起面板仍会保留进程。
+
+### 目录联动与运行环境
+
+- 默认「跟随目录」。PowerShell 在空闲提示符下跟随本地目录，输入中或命令运行中保留当前会话。「双向联动」允许 PowerShell 切换目录时定位文件区，也可手动「定位当前终端目录」。选择「独立」可取消自动联动。CMD 和 WSL 仅设置启动目录。WSL 需要系统已安装并配置发行版。
+- 远程侧只联动同一主机、端口与账户的 SFTP 文件列表。远程 Shell 工作目录需确认「终端 cd」才会切换。使用「在 Arke 浏览」也需确认，原生 SFTP 文件区独立认证。终端输出中的路径通知不会直接作为命令执行。
+- 面板按需由 ArkePanel.exe 承载。Arke 主界面负责入口并预留空间，停靠时独立进程的无边框窗口跟随主窗口，使用标准输入输出管道通信。面板不新增监听端口。终端需要支持 ConPTY 的 Windows 和已安装的 Microsoft Edge WebView2 Runtime。运行库缺失时可从「新建」使用外部 PowerShell。安装器不会联网下载运行库。
+- 面板布局、字号和联动偏好保存在 %LOCALAPPDATA%\Arke-YSJ\Tools\Panel\layout.json。此文件不保存终端输出、命令、连接凭据或密码。交互式 Shell 及其他外部程序可能自行保留命令历史和访问网络。
+- 仅手动联网模式允许内嵌命令行和远程工作台。离线和内网模式下可使用已选的本地文件工具与串口。即使未勾选远程工作台，原生 SFTP 和 WebDAV 仍由文件管理器的联网策略管理。
+
 ## 安装与设置
 
 运行安装程序。通用包默认选择「手动联网模式」，默认不接管文件夹、不创建桌面快捷方式，保留本地 API，禁用菜单扩展预加载和管理员程序集成。安装器会在当前账户的开始菜单添加 Arke (YSJ)、Arke 网络与隐私、Arke 恢复资源管理器。应用安装在 %LOCALAPPDATA%\Programs\Arke-YSJ。与其他非便携 Arke 实例共用用户配置，安装前请退出其他版本。
@@ -23,10 +40,10 @@
 
 需要手动恢复时，使用开始菜单的「Arke 恢复资源管理器」。即使主程序目录损坏，仍可运行 %LOCALAPPDATA%\Programs\Arke-YSJ-Recovery\Recovery.exe --restore。不要手动删除恢复目录。Windows 设置 → 应用 → 已安装的应用 → Arke (YSJ) 可卸载。用户设置、历史备份和恢复工具保留。旧文件位于恢复目录下带时间戳的 backup 子目录，由 destinations.txt 标明顺序。
 
-## 0.13.2-ysj.3 远程工作台和串口终端
+## 可选远程工作台和串口终端
 
 1. 关闭正在传输的任务和工具窗口，运行安装器。保留默认的「手动联网模式」，点「选择工具组件…」。按需勾选「远程工作台」或「串口终端」。两项全新安装时均关闭。「系统 SSH / SFTP」只启动 Windows OpenSSH，可以不勾选。
-2. 在 Arke 的本地目录按 Ctrl+Shift+J 打开工具箱，选择对应标签页启动。工作台另需本机已安装 Microsoft Edge WebView2 Runtime。客户端使用内嵌的 xterm.js 界面，不从网页加载脚本。
+2. 从「＋ 新建」选择 SSH 或串口。独立工具箱也可启动旧版独立工作台。工作台另需本机已安装 Microsoft Edge WebView2 Runtime。客户端使用内嵌的 xterm.js 界面，不从网页加载脚本。
 3. 以后通过开始菜单的「Arke 网络与隐私」修改组件。先退出工具箱、工作台和串口终端。安装包自带压缩组件，启用时校验并解包，禁用后移除工作目录里的组件程序，压缩包和历史备份保留。内网和离线模式均禁用远程工作台，保留勾选时切回手动模式会重新启用。原有 Arke 的 SFTP、WebDAV 按主程序网络策略运行。
 
 ### 连接与文件传输
@@ -50,11 +67,11 @@
 
 安装向导中点「选择工具组件…」。全新安装默认开启前八项，外部工具、系统 SSH / SFTP、远程工作台、串口终端及命令记录默认关闭。选择「全部关闭」可隐藏右键入口。组件开关控制功能启用状态，安装包总是包含独立的 ArkeTools.exe，便于日后启用，无需下载。升级时默认保留文件夹接管和 Win+E。要改回资源管理器，取消保留，并关闭「使用 Arke 打开文件夹」。安装后可在「设置 → 集成 → 网络与隐私 → 管理策略」或开始菜单的「Arke 网络与隐私」修改工具选项，请先关闭工具箱。
 
-在本地文件夹内按 Ctrl+Shift+J，或右键选择「Arke 工具箱」。右键单个文件夹时以该目录为根。选中文件时最多带入 32 项。Ctrl+Shift+H 打开当前目录命令页，可在键盘快捷键设置中修改。工具箱由独立进程按需运行，不注册后台服务，不接收 API 的启动命令。没有 AI 功能。
+在本地文件夹按 Ctrl+Shift+J 打开面板，也可右键选择「Arke 工具箱」使用独立窗口。右键单个文件夹时以该目录为根。选中文件时最多带入 32 项。Ctrl+Shift+H 打开当前目录命令页，可在键盘快捷键设置中修改。工具箱由独立进程按需运行，不注册后台服务，不接收 API 的启动命令。没有 AI 功能。
 
 | 组件 | 操作和限制 |
 | --- | --- |
-| 搜索 | 手动联网模式下默认查询正在运行的 Everything 客户端的本机索引。客户端不可用时当前目录查询退回普通文件名搜索。全盘查询需运行客户端。可显式打开 Everything 窗口。内容搜索可选 ripgrep，按 PATH 及已安装的 VS Code 路径查找，缺少时回退内置搜索。内置内容搜索按字面匹配 2 MiB 以内的 UTF-8 文本。原有 Arke 搜索框和全盘索引设置保持不变。 |
+| 搜索 | 手动联网模式下默认查询正在运行的 Everything 客户端的本机索引。客户端不可用时当前目录查询退回普通文件名搜索。全盘查询需运行客户端。可显式打开 Everything 窗口。内容搜索可选 ripgrep，按 PATH 及已安装的 VS Code 路径查找，缺少时回退内置搜索。内置内容搜索按字面匹配 2 MiB 以内的 UTF-8 文本。原有 Arke 默认搜索方式和全盘索引设置保持不变。 |
 | 文件工具 | SHA-256、SHA-512、CRC32、MD5、预期摘要校验、字节比较和 Windows Restart Manager 占用查询。仅报告系统能识别的进程。 |
 | 工程预览 | BIN 的前 8 KiB、ELF 或 AXF 头、Intel HEX 记录校验与地址范围（上限 16 MiB）、文本及日志前 64 KiB。只读，不执行程序。 |
 | 项目 | 向上识别 SCons、CMake、Cargo、Python 等项目。Git 状态、最近 30 次提交、未暂存差异统计、SVN 工作副本状态均按需调用本机命令行工具。只在可信项目中使用。 |
@@ -69,7 +86,7 @@
 
 ### 当前目录的命令历史
 
-在「选择工具组件」中启用「目录命令」，再勾选「在本机加密保存地址栏和工具箱的已运行命令」。记录地址栏成功启动的命令及工具箱内完成的单次命令。地址栏只知道启动结果，工具箱另有退出码。独立终端、第三方应用和远程终端的输入不记录。工具箱可选「本次不记录」。过滤常见敏感参数时仍可能遗漏，避免把密码和令牌写在命令行。
+在「选择工具组件」中启用「本地终端与目录命令」，再勾选「在本机加密保存地址栏和工具箱的已运行命令」。记录地址栏成功启动的命令及工具箱内完成的单次命令。地址栏只知道启动结果，工具箱另有退出码。独立终端、第三方应用和远程终端的输入不记录。工具箱可选「本次不记录」。过滤常见敏感参数时仍可能遗漏，避免把密码和令牌写在命令行。
 
 按 Ctrl+Shift+H 后，可按目录、项目、全部、已固定切换范围。按上下键或双击只填入命令。再次运行使用顶部显示的当前目录和 PowerShell，请检查原始命令语法。历史按目录和来源合并重复命令，保留最近 500 条未固定项。支持逐条移除和按筛选范围清空。关闭记录不会删除旧历史。
 
@@ -77,31 +94,34 @@
 
 ## 构建与验证
 
-在仓库根目录执行。构建需要 Python、Rust、MSVC、Windows SDK 和 .NET Framework 编译器。包含远程工作台时还需 .NET SDK 10。第一次编译需下载依赖，远程组件使用 NuGet 锁文件和带 SHA-512 校验的 npm 压缩包。
+在仓库根目录执行。构建需要 Python、Rust、MSVC、Windows SDK 和 .NET Framework 编译器。所有版本还需 .NET SDK 10。第一次编译需下载依赖，面板与远程组件使用 NuGet 锁文件和带 SHA-512 校验的 npm 压缩包。
 
 ```powershell
 python distribution/build.py --network-default manual --network-max manual
-python distribution/build.py --network-max intranet
-python distribution/build.py --network-max offline
+# 构建其他上限时，将上面两处 manual 同时换为 intranet 或 offline。
 python distribution/test_guard.py
 python distribution/test_setup.py
 python distribution/test_tools.py
-.\distribution\smoke.ps1 -Installer .\dist\ysj\Arke-0.13.2-ysj.3-x64-manual-setup.exe
+.\distribution\smoke.ps1 -Installer .\dist\ysj\Arke-0.13.2-ysj.4-x64-manual-setup.exe
 ```
 
 先构建目标版本，再执行对应安装器的验证。手动联网版本的附加测试使用隔离的 IPv4 回环服务器、临时密钥和测试目录。需要 WebView2 Runtime，安装 Git for Windows 时会额外测试 Bash 采样脚本。
 
 ```powershell
-python distribution/test_package.py dist/ysj/Arke-0.13.2-ysj.3-x64-manual-setup.exe
+python distribution/test_package.py dist/ysj/Arke-0.13.2-ysj.4-x64-manual-setup.exe
+python distribution/test_panel_process.py
+python distribution/build_panel.py --probe
 python distribution/build_remote.py --probe
 python -m venv target/ysj3/venv
 .\target\ysj3\venv\Scripts\python.exe -m pip install asyncssh==2.24.2
 .\target\ysj3\venv\Scripts\python.exe distribution/remote-tests/loopback.py
+.\target\ysj3\venv\Scripts\python.exe distribution/remote-tests/panel.py
 ```
 
 设置 ARKE_TEST_EVERYTHING=1 后运行 test_tools.py 可额外验证本机正在运行的 Everything 客户端。工具测试需可用的 Git 和 Windows PowerShell。
 
 网络上限从低到高为 offline、intranet、manual。只指定上限时默认模式与上限相同。内网包和离线包不带 Remote.pkg，主程序内置的远程位置实现受编译上限约束。产物及 SHA256 位于 dist\ysj。安装器可用 --verify 加一个不存在的临时目录进行解包和策略检查，或使用 --install manual 进行当前用户无界面安装并保留现有关联。安装完成后从开始菜单启动。
+
 ## 可选防火墙规则
 
 本包附带 Firewall.ps1，默认只查询。需要额外隔离菜单进程时，在同一用户的管理员 PowerShell 中执行以下命令。安装、模式切换及卸载均不修改这些规则，手动设置后应在卸载前用 Undo 撤销。若指定 App 则同时限制主程序自身的 SFTP 和 WebDAV，可能影响内网，和模式无关。

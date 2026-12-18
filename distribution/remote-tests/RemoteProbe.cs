@@ -137,12 +137,19 @@ internal static class RemoteProbe {
             }
             using(var form=Ui.Window("Arke   /   远程工作台",1260,780)){
                 var tabs=new TabControl{Dock=DockStyle.Fill};form.Controls.Add(tabs);
-                var a=new Desk(p,local);var b=new Desk(p,local);tabs.TabPages.Add(a);tabs.TabPages.Add(b);
+                var a=new Desk(p,local);var b=new Desk(p,local,true){DockNotify=_=>{}};tabs.TabPages.Add(a);tabs.TabPages.Add(b);
                 form.ShowInTaskbar=false;form.Location=new Point(-6000,-6000);form.StartPosition=FormStartPosition.Manual;form.Show();
                 Console.WriteLine("Context A "+SynchronizationContext.Current);a.Start(pass,"");Pump(()=>a.Loaded,24000);
                 a.Signal();Pump(()=>a.Followed);
                 tabs.SelectedTab=b;Console.WriteLine("Context B "+SynchronizationContext.Current);b.Start(pass,"");try{Pump(()=>b.Loaded,20000);}finally{Console.WriteLine("UI B: "+b.StateInfo+" A: "+a.StateInfo);}
                 Ok(a.Active && b.Active,"concurrent UI sessions");
+                Ok((bool)DockExport.Dispatch(b,"Matches",new object[]{p.Host,p.Port,p.User}),"match identity");
+                Ok(!(bool)DockExport.Dispatch(b,"Matches",new object[]{p.Host,p.Port,"other"}),"different account");
+                DockExport.Dispatch(b,"Style",new object[]{true,16,false});
+                DockExport.Dispatch(b,"Select",new object[]{"tools",p.Folder,1});
+                b.Size=new Size(475,360);
+                Application.DoEvents();
+                DockExport.Dispatch(b,"Select",new object[]{"terminal",p.Folder,1});
                 Render(form,"workspace");
                 Ok(!a.SampleNow(),"hidden tab must not sample resources");
                 Ok(b.SampleNow(),"foreground monitor starts sampling");

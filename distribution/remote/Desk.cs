@@ -35,16 +35,18 @@ internal sealed partial class Desk : TabPage {
         grid.Resize+=(s,e)=>grid.Columns[0].Width=Math.Max(132,grid.ClientSize.Width-275);
         return grid;
     }
-    internal Desk(Profile profile,string root){
+    internal Desk(Profile profile,string root,bool integrated=false){
         Profile=profile;link=new Link(profile);local=root;remote="/";Text=profile.Name+"   ·   连接中";BackColor=Color.White;Padding=new Padding(5);
+        if(integrated)InitDock();else{
         var main=new SplitContainer{Dock=DockStyle.Fill,Orientation=Orientation.Horizontal,Size=new Size(1100,720),SplitterDistance=340,SplitterWidth=6};
         main.Panel1MinSize=185;main.Panel2MinSize=180;
         main.Panel1.Controls.Add(files);main.Panel2.Controls.Add(lower);
         lower.TabPages.AddRange(new[]{consolePage,actionsPage,monitorPage});files.SplitterWidth=6;
-        var bottom=new Panel{Dock=DockStyle.Bottom,Height=39,Padding=new Padding(5,2,5,1)};
+        Controls.Add(main);}
+        var bottom=new Panel{Dock=DockStyle.Bottom,Height=integrated?30:39,Padding=new Padding(5,2,5,1)};
         stop=Ui.Button("停止操作",()=>job?.Cancel());stop.Dock=DockStyle.Right;stop.Enabled=false;
         bottom.Controls.Add(status);bottom.Controls.Add(stop);
-        Controls.Add(main);Controls.Add(bottom);
+        Controls.Add(bottom);
         SetupFiles(false,files.Panel1);SetupFiles(true,files.Panel2);SetupJobs();
         files.Enabled=lower.Enabled=false;
         here.DoubleClick+=(s,e)=>Ui.Safe(()=>OpenSelected(false));there.DoubleClick+=(s,e)=>Ui.Safe(()=>OpenSelected(true));
@@ -69,7 +71,7 @@ internal sealed partial class Desk : TabPage {
     internal async void Start(string password,string key){
         EnsureUiContext();
         try{
-            files.SplitterDistance=Math.Max(150,files.Width/2);
+            if(transferPage==null)files.SplitterDistance=Math.Max(150,files.Width/2);
             bool Confirm(string print){
                 if(ended||IsDisposed)return false;
                 return (bool)Invoke(new Func<bool>(()=>!ended&&Ui.Confirm("首次连接  "+Profile.Endpoint+
@@ -81,6 +83,11 @@ internal sealed partial class Desk : TabPage {
             var term=new Terminal(link);term.Dock=DockStyle.Fill;consolePage.Controls.Add(term);
             term.DirectoryHint+=p=>{if(follow.Checked && p!=remote)pendingPath=p;};
             term.Failure+=msg=>status.Text=msg;
+            if(DockNotify!=null){
+                term.SendToBack();term.Shortcut+=DockNotify;
+                term.BecameReady+=()=>{term.Theme(hostDark,hostFont);term.EscapeToHost(escapeHost);};
+                Text="SSH  ·  "+Profile.Account;
+            }
             _=term.Start();tick.Start();Browse(remote,true);
         }catch(Exception e){
             if(!ended){status.Text=e.Message;End();Ui.Alert("连接失败。"+e.Message);}
@@ -102,7 +109,7 @@ internal sealed partial class Desk : TabPage {
         if(busy)return;
         if(pendingPath!=null && follow.Checked && DateTime.UtcNow>=nextHint){
             var path=pendingPath;pendingPath=null;nextHint=DateTime.UtcNow.AddSeconds(1);
-            Browse(path,false);return;
+            Browse(path,false,syncMode==2);return;
         }
         if(Visible && FindForm()?.WindowState!=FormWindowState.Minimized && autoRefresh.Checked
             && lower.SelectedTab==monitorPage && DateTime.UtcNow>=nextMonitor)Monitor();
@@ -114,9 +121,12 @@ internal sealed partial class Desk : TabPage {
         job=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         try{
             var result=await Task.Run(()=>run(job.Token));job.Token.ThrowIfCancellationRequested();
-            if(!ended){status.Text="已完成";finish(result);}
-        }catch(OperationCanceledException){if(!ended)status.Text="已取消。已完成的文件和服务器端作业可能保留。";}
-        catch(Exception e){if(!ended){status.Text=label+"失败  ·  "+e.Message;if(label=="资源查询")autoRefresh.Checked=false;else Ui.Alert(status.Text);}}
+            if(!ended){
+                status.Text="已完成";finish(result);
+                if(label!="资源查询" && label!="读取目录")RecordJob(label+"    "+status.Text);
+            }
+        }catch(OperationCanceledException){RecordJob(label+"    已取消");if(!ended)status.Text="已取消。已完成的文件和服务器端作业可能保留。";}
+        catch(Exception e){if(!ended){status.Text=label+"失败  ·  "+e.Message;RecordJob(label+"    失败");if(label=="资源查询")autoRefresh.Checked=false;else Ui.Alert(status.Text);}}
         finally{
             busy=false;job.Dispose();job=null;
             if(!ended){stop.Enabled=false;files.Enabled=actionsPage.Enabled=monitorPage.Enabled=true;}
@@ -180,12 +190,13 @@ internal sealed partial class Desk : TabPage {
     void LocalBrowse(string path){
         Work("读取本机目录",t=>LocalList(path),v=>{local=localPath.Text=Gate.Local(path);Fill(here,v);});
     }
-    void Browse(string path,bool both){
+    void Browse(string path,bool both,bool notifyHost=false){
         path=Gate.Dir(path);
         Work("读取目录",t=>(far:link.List(path,t),near:both?LocalList(local):null),r=>{
             if(both){localPath.Text=local;Fill(here,r.near);}
             remote=remotePath.Text=path;Fill(there,r.far);RefreshHistory();
-            status.Text=Profile.Account+"    ·    "+r.far.Count+" 项（最多 5000 项，不跟随链接）";
+            if(notifyHost)NotifyPath();
+            status.Text=Profile.Account+"    ·    "+path+"    ·    "+r.far.Count+" 项"+(DockNotify!=null?"    ·    切换 Shell 目录请点「终端 cd」":"（最多 5000 项，不跟随链接）");
         });
     }
     Action<string> Progress(){

@@ -10,7 +10,7 @@ using System.Threading;
 using System.Web.Script.Serialization;
 
 internal static class Gate {
-    internal static readonly string Root=Directory.GetParent(AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\')).FullName;
+    internal static readonly string Root=Directory.GetParent(Path.GetDirectoryName(typeof(Gate).Assembly.Location)).FullName;
     internal static readonly string Data=Directory.Exists(Path.Combine(Root,"data")) ? Path.Combine(Root,"data","remote") :
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Arke-YSJ","Remote");
     internal static bool Allowed(){

@@ -6,6 +6,7 @@ import sys
 import tempfile
 import zipfile
 from build_remote import REMOTE_FILES, ROOT
+from build_panel import PANEL_FILES
 
 installer = Path(sys.argv[1]).resolve(strict=True)
 actual = sha256(installer.read_bytes()).hexdigest().upper()
@@ -19,6 +20,11 @@ with tempfile.TemporaryDirectory(dir=ROOT / 'target') as tmp:
     assert 'mode=manual' in initial and 'history=0' in initial
     assert 'tools=search,files,preview,projects,disk,sync,workspaces,commands' in initial
     assert (app / 'README.zh-CN.md').read_bytes() == (ROOT / 'distribution/README.zh-CN.md').read_bytes()
+    for part in PANEL_FILES:
+        assert (app / part).read_bytes() == (ROOT / 'target/ysj4/panel' / part).read_bytes()
+    assert not list(app.glob('*Ssh*.dll'))
+    assert subprocess.run([app/'ArkePanel.exe'],timeout=10).returncode==2
+    assert subprocess.run([app/'ArkePanel.exe','0','0'],timeout=10).returncode==3
     for name, expected in [('Serial', ['ArkeSerial.exe']), ('Remote', REMOTE_FILES)]:
         dest = app / name
         assert not dest.exists()
@@ -50,4 +56,4 @@ with tempfile.TemporaryDirectory(dir=ROOT / 'target') as tmp:
     cfg.unlink()
     run('Remote', 3)
     run('Serial', 3)
-print('Release checksum, docs, component manifests and 12 startup checks passed.', actual)
+print('Release checksum, docs, component manifests and 14 startup checks passed.', actual)

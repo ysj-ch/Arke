@@ -40,16 +40,22 @@ internal static partial class ArkeDistribution {
         if(trusted.Length>1024 || trusted.Contains("\r")||trusted.Contains("\n")||!trusted.Split(',').All(ValidNetwork))throw new ArgumentException("请输入以逗号分隔的 CIDR 网段，如 192.168.1.0/24");
         return "mode="+Modes[mode]+"\ntrusted="+trusted+"\napi="+(api?"1":"0")+"\nwarm="+(warm&&mode==2?"1":"0")+"\nadmin="+(admin?"1":"0")+"\n";
     }
+    static void CheckPanel(string folder){
+        for(int i=0;i<PanelFiles.Names.Length;i++)
+            Require(Hash(Path.Combine(folder,PanelFiles.Names[i]))==PanelFiles.Hashes[i],"面板文件校验失败 "+PanelFiles.Names[i]);
+    }
     static void Extract(string dest) {
         Directory.CreateDirectory(dest);
         using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("payload"))
         using(var zip=new ZipArchive(stream,ZipArchiveMode.Read)){
             var files=new List<string>{"arke.exe","ArkeSettings.exe","ArkeTools.exe","LICENSE","NOTICE","README.zh-CN.md","Firewall.ps1","Serial.pkg"};
+            files.AddRange(PanelFiles.Names);
             if(Parts.RemoteHash.Length>0)files.Add("Remote.pkg");
             foreach(string name in files){
                 zip.GetEntry(name).ExtractToFile(Path.Combine(dest,name));
             }
         }
+        CheckPanel(dest);
         Require(Hash(Path.Combine(dest,"Serial.pkg"))==Parts.SerialHash,"串口组件校验失败");
         if(Parts.RemoteHash.Length>0)Require(Hash(Path.Combine(dest,"Remote.pkg"))==Parts.RemoteHash,"远程组件校验失败");
         if(Hash(Path.Combine(dest,"ArkeTools.exe"))!=ToolsBuild.Sha)throw new InvalidDataException("工具箱校验失败");
@@ -57,12 +63,12 @@ internal static partial class ArkeDistribution {
         File.Copy(Path.Combine(dest,"arke.exe"),Path.Combine(dest,"ArkeShell.exe"));
     }
     static void CheckToolsClosed() {
-        foreach(var process in new[]{"ArkeTools","ArkeRemote","ArkeSerial"})
+        foreach(var process in new[]{"ArkeTools","ArkeRemote","ArkeSerial","ArkePanel"})
         foreach(var p in Process.GetProcessesByName(process))using(p) {
             string name=null;
             try{name=p.MainModule.FileName;}catch{}
             if(name!=null && name.StartsWith(App+"\\",StringComparison.OrdinalIgnoreCase))
-                throw new IOException("请先关闭 Arke 工具箱、远程工作台和串口终端，再继续。");
+                throw new IOException("请先退出带有终端面板的 Arke 窗口，并关闭独立工具箱、远程工作台与串口终端。");
         }
     }
     // Only replace files named in this build's manifest. No recursive cleanup of a user directory.
@@ -146,6 +152,7 @@ internal static partial class ArkeDistribution {
                 foreach(string file in Directory.GetFiles(stage))replace(file,Path.Combine(App,Path.GetFileName(file)));
                 string oldRemote=Path.Combine(App,"Remote.pkg");
                 if(!Catalog.CanRemote && File.Exists(oldRemote))replace(null,oldRemote);
+                CheckPanel(App);
                 Components(policy,replace);
                 replace(SettingsExe,Guard);replace(SettingsExe,Tools);replace(Exe,Backup);
                 if(Hash(Path.Combine(App,"ArkeTools.exe"))!=ToolsBuild.Sha || Hash(Exe)!=Build.Sha || Hash(Backup)!=Build.Sha || Hash(Path.Combine(App,"ArkeShell.exe"))!=Build.Sha)throw new IOException("安装校验失败");
@@ -188,6 +195,10 @@ internal static partial class ArkeDistribution {
             if(File.Exists(link) && new[]{Exe,SettingsExe,Tools}.Contains((string)ws.CreateShortcut(link).TargetPath,StringComparer.OrdinalIgnoreCase))File.Delete(link);
         }
         Components("",(src,to)=>File.Delete(to));
+        foreach(string f in PanelFiles.Names){
+            string target=Path.Combine(App,f);
+            if(File.Exists(target) && Hash(target)==PanelFiles.Hashes[Array.IndexOf(PanelFiles.Names,f)])File.Delete(target);
+        }
         foreach(string f in new[]{Path.Combine(App,"Serial.pkg"),Path.Combine(App,"Remote.pkg"),Guard,Backup,Exe,SettingsExe,Config,Path.Combine(App,"ArkeTools.exe"),Path.Combine(App,"ArkeShell.exe"),Path.Combine(App,"integration.once"),Path.Combine(App,"LICENSE"),Path.Combine(App,"NOTICE"),Path.Combine(App,"README.zh-CN.md"),Path.Combine(App,"Firewall.ps1")}){
             if(File.Exists(f))File.Delete(f);
         }
@@ -247,7 +258,7 @@ internal static partial class ArkeDistribution {
             var chosen=TextAt(f,Catalog.Summary(features,history),top+6,30,10,false);
             chosen.Left=185;chosen.Width=360;f.Controls.Add(choose);
             choose.Click+=(s,e)=>{Catalog.Choose(f,ref features,ref history,modes.SelectedIndex);chosen.Text=Catalog.Summary(features,history);};
-            TextAt(f,setup?"仅安装到当前账户。之后可在设置 → 集成中切换。":"保存后重启 Arke 生效。请先完成文件传输。",top+46,36,10,false);
+            TextAt(f,setup?"Alt + F12 打开终端面板。SSH 和串口可在「选择工具组件」中勾选。":"保存后重启 Arke 生效。请先完成文件传输。",top+46,36,10,false);
             var save=new Button{Text=setup?"安装并启动":"保存并重启",Left=382,Top=f.ClientSize.Height-67,Width=157,Height=43,BackColor=Color.FromArgb(22,84,165),ForeColor=Color.White,FlatStyle=FlatStyle.Flat};
             var cancel=new Button{Text="取消",Left=251,Top=save.Top,Width=115,Height=43,DialogResult=DialogResult.Cancel};
             f.Controls.Add(save);f.Controls.Add(cancel);f.CancelButton=cancel;

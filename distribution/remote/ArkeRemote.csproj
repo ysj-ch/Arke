@@ -5,7 +5,7 @@
     <AssemblyName>ArkeRemote</AssemblyName>
     <PlatformTarget>x64</PlatformTarget>
     <LangVersion>latest</LangVersion>
-    <Version>0.13.2.3</Version>
+    <Version>0.13.2.4</Version>
     <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <GenerateBindingRedirectsOutputType>true</GenerateBindingRedirectsOutputType>

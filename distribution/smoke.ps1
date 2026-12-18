@@ -36,7 +36,7 @@ foreach($test in @('offline','intranet','manual')){
             $commands=($probe.StandardOutput.ReadToEnd() | ConvertFrom-Json).commands.id
             if(!$probe.WaitForExit(8000) -or 'refresh' -notin $commands -or 'directory_commands' -in $commands -or 'local_tools' -in $commands){throw 'Unsafe or missing command list'}
         }
-        $helpers=@(Get-Process -Name ArkeTools -ErrorAction SilentlyContinue | Where-Object Path -eq $toolPath)
+        $helpers=@(Get-Process -Name ArkeTools,ArkePanel,ArkeRemote,ArkeSerial -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase) })
         if($helpers.Count -gt 0){throw 'Tools started before use'}
         $workers=@(Get-Process -Name ArkeShell -ErrorAction SilentlyContinue | Where-Object Path -eq (Join-Path $root 'ArkeShell.exe'))
         $tcp=@(Get-NetTCPConnection | Where-Object OwningProcess -eq $p.Id)

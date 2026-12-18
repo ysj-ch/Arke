@@ -74,6 +74,7 @@ change('            return Show(true);','''
     Install(Options(Build.Default,Defaults,true,false,false)+Catalog.Options("commands,disk",true),"folders",true);
     Show(true);
     Require(Read("tools","")=="disk,commands" && Read("history","")=="1","tool options");
+    CheckPanel(App);
     Require(Hash(Path.Combine(App,"ArkeTools.exe"))==ToolsBuild.Sha,"helper integrity");
     Require(File.ReadAllText(Path.Combine(App,"integration.once"))=="folders","takeover");
     Require(File.Exists(Entry) && File.Exists(DesktopLink) && File.Exists(Preferences) && File.Exists(RestoreLink),"shortcuts");
@@ -113,6 +114,7 @@ change('            return Show(true);','''
     Configure(both);
     Remove();
     Require(!File.Exists(remote) && !File.Exists(serial) && !File.Exists(Path.Combine(App,"Serial.pkg")) && !File.Exists(Path.Combine(App,"Remote.pkg")),"uninstall components");
+    Require(!PanelFiles.Names.Any(name=>File.Exists(Path.Combine(App,name))),"panel removal");
     Require(!File.Exists(Entry) && !File.Exists(DesktopLink) && !File.Exists(Exe) && !File.Exists(Guard) && !File.Exists(Path.Combine(App,"ArkeTools.exe")) && File.Exists(Path.Combine(Programs,"restore.test")),"uninstall");
     return 0;''')
 change('bool silent=args.Length>0 && (args[0]=="--verify" || args[0]=="--install");','bool silent=true;')

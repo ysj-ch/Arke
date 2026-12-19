@@ -140,7 +140,7 @@ mod tests {
     use super::*;
     #[test]
     fn parses_concrete_hosts_only() {
-        let cfg = r#"
+        let cfg = r"
         # global default
         Host *
             ServerAliveInterval 30
@@ -152,7 +152,7 @@ mod tests {
         Host staging *.internal
             HostName staging.example.com
             User deploy
-        "#;
+        ";
         let list = parse(cfg);
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].alias, "dev-box");

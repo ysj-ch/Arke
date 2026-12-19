@@ -380,39 +380,51 @@ pub fn registry(remove: bool) -> Result<()> {
     Ok(())
 }
 fn instance(pid: u32, path: &Path) -> bool {
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h.is_null() {
-            return false;
-        }
-        let mut b = vec![0u16; 32768];
-        let mut n = b.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, 0, b.as_mut_ptr(), &mut n);
-        CloseHandle(h);
-        ok != 0
-            && String::from_utf16_lossy(&b[..n as usize])
-                .eq_ignore_ascii_case(&path.to_string_lossy())
+    // SAFETY: Opening a process with limited query rights is safe for any PID.
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h.is_null() {
+        return false;
     }
+    let mut b = vec![0u16; 32768];
+    let mut n = b.len() as u32;
+    // SAFETY: `h` is a valid non-null process handle and `b` has capacity `n` UTF-16 code units.
+    let ok = unsafe { QueryFullProcessImageNameW(h, 0, b.as_mut_ptr(), &mut n) };
+    // SAFETY: `h` is a valid open handle owned by this function and closed once.
+    unsafe {
+        CloseHandle(h);
+    }
+    ok != 0
+        && String::from_utf16_lossy(&b[..n as usize])
+            .eq_ignore_ascii_case(&path.to_string_lossy())
 }
 fn ready(path: &Path) -> bool {
     unsafe extern "system" fn check(h: HWND, arg: isize) -> i32 {
-        unsafe {
-            if IsWindowVisible(h) == 0 || !GetWindow(h, GW_OWNER).is_null() {
-                return 1;
-            }
-            let (path, found) = &mut *(arg as *mut (PathBuf, bool));
-            let mut pid = 0;
-            GetWindowThreadProcessId(h, &mut pid);
-            if instance(pid, path)
-                && SendMessageTimeoutW(h, 0, 0, 0, SMTO_ABORTIFHUNG, 250, std::ptr::null_mut()) != 0
-            {
-                *found = true;
-                return 0;
-            }
-            1
+        // SAFETY: `h` is supplied by `EnumWindows`.
+        let visible = unsafe { IsWindowVisible(h) };
+        // SAFETY: `h` is supplied by `EnumWindows`.
+        let owner = unsafe { GetWindow(h, GW_OWNER) };
+        if visible == 0 || !owner.is_null() {
+            return 1;
         }
+        // SAFETY: `arg` points to the caller's stack `(PathBuf, bool)` for the synchronous `EnumWindows` call.
+        let (path, found) = unsafe { &mut *(arg as *mut (PathBuf, bool)) };
+        let mut pid = 0;
+        // SAFETY: `h` is valid and `pid` is a writable stack `u32`.
+        unsafe {
+            GetWindowThreadProcessId(h, &mut pid);
+        }
+        // SAFETY: `SendMessageTimeoutW` probes window responsiveness without dereferencing pointers.
+        let responsive = unsafe {
+            SendMessageTimeoutW(h, 0, 0, 0, SMTO_ABORTIFHUNG, 250, std::ptr::null_mut())
+        };
+        if instance(pid, path) && responsive != 0 {
+            *found = true;
+            return 0;
+        }
+        1
     }
     let mut state = (path.to_owned(), false);
+    // SAFETY: `state` stays alive on the stack for the entire synchronous `EnumWindows` call.
     unsafe {
         EnumWindows(Some(check), &mut state as *mut _ as isize);
     }

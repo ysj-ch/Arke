@@ -55,9 +55,9 @@ fn protect(data: &[u8], save: bool) -> Result<Vec<u8>> {
         pbData: data.as_ptr() as *mut u8,
     };
     let mut out = CRYPT_INTEGER_BLOB::default();
-    // DPAPI allocates the output, LocalFree releases it after the copy.
-    unsafe {
-        let ok = if save {
+    let ok = if save {
+        // SAFETY: `blob` points to `data` which stays alive during `CryptProtectData`, and `out` is initialized.
+        unsafe {
             CryptProtectData(
                 &blob,
                 null(),
@@ -67,7 +67,10 @@ fn protect(data: &[u8], save: bool) -> Result<Vec<u8>> {
                 CRYPTPROTECT_UI_FORBIDDEN,
                 &mut out,
             )
-        } else {
+        }
+    } else {
+        // SAFETY: `blob` points to `data` which stays alive during `CryptUnprotectData`, and `out` is initialized.
+        unsafe {
             CryptUnprotectData(
                 &blob,
                 null_mut(),
@@ -77,12 +80,16 @@ fn protect(data: &[u8], save: bool) -> Result<Vec<u8>> {
                 CRYPTPROTECT_UI_FORBIDDEN,
                 &mut out,
             )
-        };
-        ensure!(ok != 0 && !out.pbData.is_null(), "DPAPI failed");
-        let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        }
+    };
+    ensure!(ok != 0 && !out.pbData.is_null(), "DPAPI failed");
+    // SAFETY: DPAPI returned success with a non-null buffer of `out.cbData` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize) }.to_vec();
+    // SAFETY: `out.pbData` was allocated by DPAPI and must be released once with `LocalFree`.
+    unsafe {
         LocalFree(out.pbData.cast());
-        Ok(bytes)
     }
+    Ok(bytes)
 }
 #[cfg(not(windows))]
 fn protect(_: &[u8], _: bool) -> Result<Vec<u8>> {

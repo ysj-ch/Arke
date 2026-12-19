@@ -67,6 +67,7 @@ pub fn safe_local(dir: &Path) -> Result<()> {
             "请使用本机目录"
         );
         let root = [u16::from(b[0]), 58, 92, 0];
+        // SAFETY: `root` is a NUL-terminated UTF-16 drive root buffer on the stack.
         let ty = unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) };
         ensure!(matches!(ty, 2 | 3 | 6), "不支持网络映射盘");
         ensure!(
@@ -94,7 +95,7 @@ pub fn prompt_token() -> String {
             BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
         };
         let mut bytes = [0u8; 16];
-        // The system RNG writes exactly 16 bytes to the stack buffer.
+        // SAFETY: `bytes` is a valid writable 16-byte stack buffer for the system RNG.
         if unsafe {
             BCryptGenRandom(
                 std::ptr::null_mut(),
@@ -113,6 +114,7 @@ pub fn system_exe(rel: &str) -> PathBuf {
     #[cfg(windows)]
     {
         let mut raw = [0u16; 1024];
+        // SAFETY: `raw` is a writable 1024-u16 stack buffer and its length matches the call.
         let len = unsafe {
             windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(
                 raw.as_mut_ptr(),

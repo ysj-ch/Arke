@@ -55,9 +55,11 @@ pub fn find(root: &Path, q: &str) -> Result<Vec<PathBuf>> {
     const REPLY: usize = 0x41524b35;
     unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
         if m == WM_COPYDATA && l != 0 {
+            // SAFETY: For `WM_COPYDATA`, Windows guarantees `l` points to a valid `COPYDATASTRUCT`.
             let msg = unsafe { &*(l as *const COPYDATASTRUCT) };
             if msg.dwData == REPLY && (28..=4194304).contains(&msg.cbData) && !msg.lpData.is_null()
             {
+                // SAFETY: `lpData` is non-null and valid for `cbData` bytes for the duration of `WM_COPYDATA`.
                 let data = unsafe {
                     std::slice::from_raw_parts(msg.lpData.cast::<u8>(), msg.cbData as usize)
                 };
@@ -66,6 +68,7 @@ pub fn find(root: &Path, q: &str) -> Result<Vec<PathBuf>> {
             }
             return 0;
         }
+        // SAFETY: Forwarding unhandled window messages to `DefWindowProcW` is required by Win32.
         unsafe { DefWindowProcW(h, m, w, l) }
     }
     ensure!(
@@ -85,22 +88,27 @@ pub fn find(root: &Path, q: &str) -> Result<Vec<PathBuf>> {
         root.display().to_string().trim_end_matches('\\'),
         q
     );
-    // The HWND lives only on this worker thread. All IPC and message pumping are bounded.
-    unsafe {
-        let target = FindWindowW(client.as_ptr(), null());
-        ensure!(!target.is_null(), "Everything unavailable");
-        let module = GetModuleHandleW(null());
-        static REGISTER: std::sync::Once = std::sync::Once::new();
-        REGISTER.call_once(|| {
-            let def = WNDCLASSW {
-                hInstance: module,
-                lpszClassName: class.as_ptr(),
-                lpfnWndProc: Some(proc),
-                ..Default::default()
-            };
+    // SAFETY: `client` is a valid NUL-terminated UTF-16 class name.
+    let target = unsafe { FindWindowW(client.as_ptr(), null()) };
+    ensure!(!target.is_null(), "Everything unavailable");
+    // SAFETY: Passing null returns the current module handle.
+    let module = unsafe { GetModuleHandleW(null()) };
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        let def = WNDCLASSW {
+            hInstance: module,
+            lpszClassName: class.as_ptr(),
+            lpfnWndProc: Some(proc),
+            ..Default::default()
+        };
+        // SAFETY: `def` points to valid UTF-16 class name and matching module handle for this registration.
+        unsafe {
             RegisterClassW(&def);
-        });
-        let win = CreateWindowExW(
+        }
+    });
+    // SAFETY: Creating a message-only window owned by this thread using the registered class.
+    let win = unsafe {
+        CreateWindowExW(
             0,
             class.as_ptr(),
             null(),
@@ -113,23 +121,26 @@ pub fn find(root: &Path, q: &str) -> Result<Vec<PathBuf>> {
             null_mut(),
             module,
             null(),
-        );
-        ensure!(!win.is_null(), "message window");
-        RESULT.with(|r| r.take());
-        let mut bytes = Vec::new();
-        for v in [win as u32, REPLY as u32, 0, 0, 1000] {
-            bytes.extend(v.to_le_bytes())
-        }
-        for u in wide(&text) {
-            bytes.extend(u.to_le_bytes())
-        }
-        let packet = COPYDATASTRUCT {
-            dwData: 2,
-            cbData: bytes.len() as u32,
-            lpData: bytes.as_mut_ptr().cast(),
-        };
-        let mut r = 0;
-        let ok = SendMessageTimeoutW(
+        )
+    };
+    ensure!(!win.is_null(), "message window");
+    RESULT.with(|r| r.take());
+    let mut bytes = Vec::new();
+    for v in [win as u32, REPLY as u32, 0, 0, 1000] {
+        bytes.extend(v.to_le_bytes())
+    }
+    for u in wide(&text) {
+        bytes.extend(u.to_le_bytes())
+    }
+    let packet = COPYDATASTRUCT {
+        dwData: 2,
+        cbData: bytes.len() as u32,
+        lpData: bytes.as_mut_ptr().cast(),
+    };
+    let mut r = 0;
+    // SAFETY: `packet` and its backing `bytes` live until `SendMessageTimeoutW` returns.
+    let ok = unsafe {
+        SendMessageTimeoutW(
             target,
             WM_COPYDATA,
             win as usize,
@@ -137,24 +148,32 @@ pub fn find(root: &Path, q: &str) -> Result<Vec<PathBuf>> {
             SMTO_ABORTIFHUNG,
             1200,
             &mut r,
-        );
-        let start = std::time::Instant::now();
-        while ok != 0 && r != 0 && start.elapsed().as_millis() < 3200 {
-            let mut msg = MSG::default();
-            if PeekMessageW(&mut msg, win, 0, 0, PM_REMOVE) != 0 {
+        )
+    };
+    let start = std::time::Instant::now();
+    while ok != 0 && r != 0 && start.elapsed().as_millis() < 3200 {
+        let mut msg = MSG::default();
+        // SAFETY: `msg` is initialized and `win` is a valid HWND created on this thread.
+        let got = unsafe { PeekMessageW(&mut msg, win, 0, 0, PM_REMOVE) };
+        if got != 0 {
+            // SAFETY: `msg` was just populated by `PeekMessageW`.
+            unsafe {
                 DispatchMessageW(&msg);
             }
-            if RESULT.with(|r| r.borrow().is_some()) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        DestroyWindow(win);
-        let data = RESULT
-            .with(|r| r.take())
-            .ok_or_else(|| anyhow::anyhow!("Everything timeout"))?;
-        decode(&data, root)
+        if RESULT.with(|r| r.borrow().is_some()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    // SAFETY: `win` is owned by this thread and no longer needed.
+    unsafe {
+        DestroyWindow(win);
+    }
+    let data = RESULT
+        .with(|r| r.take())
+        .ok_or_else(|| anyhow::anyhow!("Everything timeout"))?;
+    decode(&data, root)
 }
 #[cfg(not(windows))]
 pub fn find(_: &Path, _: &str) -> Result<Vec<PathBuf>> {

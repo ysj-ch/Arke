@@ -666,10 +666,11 @@ pub fn usage() -> String {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
         ..Default::default()
     };
-    // All pointers refer to initialized, writable stack values.
-    if unsafe {
-        GetSystemTimes(&mut idle, &mut k, &mut u) == 0 || GlobalMemoryStatusEx(&mut memory) == 0
-    } {
+    // SAFETY: `idle`, `k`, and `u` are initialized writable stack `FILETIME` values.
+    let times_ok = unsafe { GetSystemTimes(&mut idle, &mut k, &mut u) };
+    // SAFETY: `memory` is an initialized writable stack `MEMORYSTATUSEX` with `dwLength` set.
+    let mem_ok = unsafe { GlobalMemoryStatusEx(&mut memory) };
+    if times_ok == 0 || mem_ok == 0 {
         return String::new();
     }
     let time = |v: FILETIME| (u64::from(v.dwHighDateTime) << 32) | u64::from(v.dwLowDateTime);

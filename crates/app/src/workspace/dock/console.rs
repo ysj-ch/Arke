@@ -1195,30 +1195,57 @@ impl Console {
         }
         match self.menu {
             "new" => {
+                let mut sections: Vec<Vec<AnyElement>> = Vec::new();
                 if arke_native::enabled("commands", true) {
+                    let mut local = Vec::new();
                     for kind in ["PowerShell", "CMD", "WSL"] {
-                        item!(kind, kind, move |s, _, w, cx| {
+                        local.push(button(kind, kind, false, cx.listener(move |s, _, w, cx| {
                             s.start(kind, cx);
-                            s.focus.focus(w, cx)
-                        })
+                            s.focus.focus(w, cx);
+                        })));
                     }
+                    sections.push(local);
                 }
                 if arke_native::enabled("remote", true) {
-                    item!("ssh", "SSH", |s, _, w, cx| {
-                        s.start("SSH", cx);
-                        s.focus.focus(w, cx)
-                    });
+                    let mut ssh = Vec::new();
+                    if let Some(url) =
+                        RemoteUrl::from_path(&self.dir).filter(|u| u.scheme == Scheme::Sftp)
+                    {
+                        let label = format!("SSH · {}", url.origin().trim_start_matches("sftp://"));
+                        ssh.push(button("ssh", label, false, cx.listener(|s, _, w, cx| {
+                            s.start("SSH", cx);
+                            s.focus.focus(w, cx);
+                        })));
+                    }
                     for (i, host) in self.ssh_hosts.iter().enumerate() {
                         if let Some(url) = host.sftp_url() {
-                            let label = format!("SSH: {}", host.alias);
-                            item!(("ssh-host", i), label, move |s, _, _, cx| {
-                                s.open_ssh_host(url.clone(), cx)
-                            });
+                            let label = format!("SSH · {}", host.alias);
+                            ssh.push(button(("ssh-host", i), label, false, cx.listener(move |s, _, _, cx| {
+                                s.open_ssh_host(url.clone(), cx);
+                            })));
                         }
+                    }
+                    if !ssh.is_empty() {
+                        sections.push(ssh);
                     }
                 }
                 if arke_native::enabled("serial", false) {
-                    item!("serial", l("serial"), |s, _, _, cx| s.options("serial", cx))
+                    sections.push(vec![button("serial", l("serial"), false, cx.listener(|s, _, _, cx| {
+                        s.options("serial", cx);
+                    }))]);
+                }
+                for (si, group) in sections.into_iter().enumerate() {
+                    if si > 0 {
+                        items.push(
+                            div()
+                                .h(px(1.))
+                                .w_full()
+                                .my(px(2.))
+                                .bg(theme::line())
+                                .into_any_element(),
+                        );
+                    }
+                    items.extend(group);
                 }
             }
             "serial" => {

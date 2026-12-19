@@ -42,6 +42,31 @@ impl SshHost {
     }
 }
 
+/// Returns true when the host is clearly a Git-only SSH endpoint (no SFTP or shell).
+pub fn is_git_host(host: &SshHost) -> bool {
+    if host.user.as_deref().is_some_and(|u| u.eq_ignore_ascii_case("git")) {
+        return true;
+    }
+    let target = host
+        .host_name
+        .as_deref()
+        .unwrap_or(&host.alias)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    const GIT_HOSTS: [&str; 7] = [
+        "github.com",
+        "ssh.github.com",
+        "gitlab.com",
+        "gitee.com",
+        "bitbucket.org",
+        "codeberg.org",
+        "ssh.dev.azure.com",
+    ];
+    GIT_HOSTS
+        .iter()
+        .any(|g| target == *g || target.ends_with(&format!(".{g}")))
+}
+
 /// Parses concrete `Host` blocks from SSH config text.
 pub fn parse(text: &str) -> Vec<SshHost> {
     let mut out = Vec::new();
@@ -110,6 +135,7 @@ pub fn parse(text: &str) -> Vec<SshHost> {
         }
     }
     flush(&mut out, &mut current);
+    out.retain(|h| !is_git_host(h));
     out.truncate(32);
     out
 }
@@ -149,6 +175,9 @@ mod tests {
             User alice
             Port 2222
             IdentityFile ~/.ssh/id_ed25519
+        Host github-me
+            HostName github.com
+            User git
         Host staging *.internal
             HostName staging.example.com
             User deploy

@@ -1222,26 +1222,126 @@ impl Console {
                 }
             }
             "serial" => {
+                let mut baud_chips = Vec::new();
                 for rate in [9600, 19200, 38400, 57600, 115200, 230400, 921600] {
-                    items.push(button(
+                    baud_chips.push(button(
                         ("baud", rate as usize),
                         rate.to_string(),
                         rate == self.baud,
                         cx.listener(move |s, _, _, cx| {
                             s.baud = rate;
-                            cx.notify()
+                            cx.notify();
                         }),
-                    ))
+                    ));
                 }
+                let mut port_rows: Vec<AnyElement> = Vec::new();
                 if self.serials.is_empty() {
-                    items.push(div().child(l("noport")).into_any_element())
+                    port_rows.push(
+                        theme::type_caption(
+                            div()
+                                .px(theme::s_8())
+                                .py(theme::s_4())
+                                .text_color(theme::text_muted())
+                                .child(l("noport")),
+                        )
+                        .into_any_element(),
+                    );
+                } else {
+                    let baud_label = format!("{} →", self.baud);
+                    for (i, port) in self.serials.iter().cloned().enumerate() {
+                        let open_port = port.clone();
+                        port_rows.push(
+                            div()
+                                .id(("com", i))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .h(px(28.))
+                                .px(theme::s_8())
+                                .rounded(theme::r_row())
+                                .cursor_pointer()
+                                .hover(|d| d.bg(theme::wash()))
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.start(&open_port, cx);
+                                    s.focus.focus(w, cx);
+                                }))
+                                .child(theme::type_dense(div().child(port)))
+                                .child(theme::type_caption(
+                                    div()
+                                        .text_color(theme::text_muted())
+                                        .child(baud_label.clone()),
+                                ))
+                                .into_any_element(),
+                        );
+                    }
                 }
-                for (i, port) in self.serials.iter().cloned().enumerate() {
-                    item!(("com", i), port.clone(), move |s, _, w, cx| {
-                        s.start(&port, cx);
-                        s.focus.focus(w, cx)
-                    })
-                }
+                return Some(
+                    div()
+                        .id("term-options")
+                        .flex()
+                        .flex_col()
+                        .w(px(268.))
+                        .gap(theme::s_8())
+                        .p(theme::s_8())
+                        .max_h(px(300.))
+                        .overflow_y_scroll()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(theme::type_caption(
+                                    div()
+                                        .text_color(theme::text_muted())
+                                        .child(l("baud_rate")),
+                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(4.))
+                                        .children(baud_chips),
+                                ),
+                        )
+                        .child(div().h(px(1.)).w_full().bg(theme::line()))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(theme::type_caption(
+                                            div()
+                                                .text_color(theme::text_muted())
+                                                .child(l("serial_port")),
+                                        ))
+                                        .child(button(
+                                            "serial-refresh",
+                                            "↻",
+                                            false,
+                                            cx.listener(|_, _, _, cx| {
+                                                cx.spawn(async move |me, cx| {
+                                                    let ports = cx
+                                                        .background_executor()
+                                                        .spawn(async { term::ports() })
+                                                        .await;
+                                                    let _ = me.update(cx, |s, cx| {
+                                                        s.serials = ports;
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .detach();
+                                            }),
+                                        )),
+                                )
+                                .children(port_rows),
+                        )
+                        .into_any_element(),
+                );
             }
             "close" => {
                 item!("terminate", l("confirmclose"), |s, _, _, cx| {

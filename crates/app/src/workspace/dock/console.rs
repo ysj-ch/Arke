@@ -97,6 +97,18 @@ fn extract_selection(screen: &vt100::Screen, a: CellPos, b: CellPos) -> String {
     lines.join("\n")
 }
 
+fn looks_like_password_prompt(screen: &vt100::Screen) -> bool {
+    let (row, _) = screen.cursor_position();
+    let start = row.saturating_sub(1);
+    for r in start..=row {
+        let line = screen.contents_between(r, 0, r, screen.size().1);
+        if arke_native::history::is_password_prompt(&line) {
+            return true;
+        }
+    }
+    false
+}
+
 pub(super) struct Session {
     id: u64,
     name: String,
@@ -105,6 +117,7 @@ pub(super) struct Session {
     tx: flume::Sender<term::Control>,
     parser: Parser,
     at_prompt: bool,
+    cmd_buf: String,
     done: bool,
     pending: Option<PathBuf>,
     last: Instant,
@@ -185,6 +198,7 @@ pub(super) struct Console {
     area: Rc<Cell<(u16, u16)>>,
     cell_metrics: Rc<Cell<(f32, f32)>>,
     body_bounds: Rc<Cell<Bounds<Pixels>>>,
+    plus_x: Rc<Cell<f32>>,
     selecting: bool,
     paste_pending: Option<String>,
     ime_text: String,
@@ -222,6 +236,7 @@ impl Console {
             area: Rc::new(Cell::new((92, 16))),
             cell_metrics: Rc::new(Cell::new((8., 19.6))),
             body_bounds: Rc::new(Cell::new(Bounds::default())),
+            plus_x: Rc::new(Cell::new(8.)),
             selecting: false,
             paste_pending: None,
             ime_text: String::new(),
@@ -591,6 +606,7 @@ impl Console {
             tx,
             parser,
             at_prompt: false,
+            cmd_buf: String::new(),
             done: false,
             pending: None,
             last: Instant::now(),
@@ -730,15 +746,60 @@ impl Console {
         if !self.ime_text.is_empty() {
             return;
         }
+        let record_on = crate::settings::SettingsStore::global(cx)
+            .read(cx)
+            .settings
+            .record_folder_commands
+            || arke_core::network_policy::active().is_some_and(|p| p.command_history);
+        let mut to_record: Option<(PathBuf, String)> = None;
         if let Some(t) = self.tabs.get_mut(self.active)
             && let Some(text) = encode(k, t.parser.screen().application_cursor())
         {
+            let local_shell = matches!(t.shell.as_str(), "PowerShell" | "CMD" | "WSL");
+            let was_prompt = t.at_prompt;
+            let alt = t.parser.screen().alternate_screen();
+            let sensitive = looks_like_password_prompt(t.parser.screen());
+            if record_on && local_shell && !alt && !sensitive {
+                match k.key.as_str() {
+                    "enter" => {
+                        let line = std::mem::take(&mut t.cmd_buf);
+                        let trimmed = line.trim();
+                        let prompt_ok = t.shell != "PowerShell" || was_prompt || !trimmed.is_empty();
+                        if prompt_ok
+                            && !trimmed.is_empty()
+                            && !arke_native::history::secret(trimmed)
+                        {
+                            to_record = Some((t.dir.clone(), trimmed.to_owned()));
+                        }
+                    }
+                    "backspace" => {
+                        t.cmd_buf.pop();
+                    }
+                    "escape" => t.cmd_buf.clear(),
+                    "c" | "u" if m.control => t.cmd_buf.clear(),
+                    _ if !m.control && !m.alt && !text.chars().any(char::is_control) => {
+                        if t.cmd_buf.len() + text.len() <= 512 {
+                            t.cmd_buf.push_str(&text);
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                t.cmd_buf.clear();
+            }
             t.selection = None;
             t.pending = None;
             if !t.send(text.into_bytes()) {
                 self.notice = l("busy")
             }
             cx.notify();
+        }
+        if let Some((dir, cmd)) = to_record {
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = arke_native::history::change(&dir, &cmd, "add_setting");
+                })
+                .detach();
         }
     }
 
@@ -864,6 +925,14 @@ impl EntityInputHandler for Console {
         if !new_text.is_empty()
             && let Some(t) = self.tabs.get_mut(self.active)
         {
+            if matches!(t.shell.as_str(), "PowerShell" | "CMD" | "WSL")
+                && !t.parser.screen().alternate_screen()
+                && !looks_like_password_prompt(t.parser.screen())
+                && !new_text.chars().any(char::is_control)
+                && t.cmd_buf.len() + new_text.len() <= 512
+            {
+                t.cmd_buf.push_str(new_text);
+            }
             t.selection = None;
             t.pending = None;
             let _ = t.send(new_text.as_bytes().to_vec());
@@ -1362,12 +1431,31 @@ impl Render for Console {
             );
         }
         // Keep '+' right beside the last session tab (CLion / Windows Terminal style).
-        tabs = tabs.child(icon(
-            "new",
-            Icon::Plus,
-            l("new"),
-            cx.listener(|s, _, _, cx| s.options("new", cx)),
-        ));
+        let plus_x = self.plus_x.clone();
+        let body_bounds_for_plus = self.body_bounds.clone();
+        tabs = tabs.child(
+            div()
+                .relative()
+                .flex_none()
+                .child(
+                    gpui::canvas(
+                        move |b, _, _| {
+                            let origin_x = f32::from(body_bounds_for_plus.get().left());
+                            let local = (f32::from(b.left()) - origin_x + 8.).max(8.);
+                            plus_x.set(local);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .child(icon(
+                    "new",
+                    Icon::Plus,
+                    l("new"),
+                    cx.listener(|s, _, _, cx| s.options("new", cx)),
+                )),
+        );
         bar = bar.child(tabs);
         if self.tabs.get(self.active).is_some_and(|t| t.done) {
             bar = bar.child(button(
@@ -1646,11 +1734,18 @@ impl Render for Console {
                     .child(status),
             ))
             .children(popover.map(|pop| {
+                let panel_w = f32::from(self.body_bounds.get().size.width).max(260.);
+                let anchor_left = self.plus_x.get().clamp(8., (panel_w - 200.).max(8.));
                 div()
+                    .id("term-popover")
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .absolute()
                     .top(theme::h_ctx() + px(2.))
                     .when(align_right, |d| d.right(theme::s_8()))
-                    .when(!align_right, |d| d.left(theme::s_8()))
+                    .when(!align_right, |d| d.left(px(anchor_left)))
                     .child(pop)
             }))
     }

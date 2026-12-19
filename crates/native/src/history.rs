@@ -8,8 +8,33 @@ pub struct Record {
     pub dir: String,
     pub text: String,
     pub pin: bool,
+    #[serde(default)]
+    pub count: u32,
+    #[serde(default)]
+    pub last_used: u64,
+}
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 static GATE: Mutex<()> = Mutex::new(());
+/// Returns true when visible terminal prompt lines look like a password/secret request.
+pub fn is_password_prompt(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "password",
+        "passphrase",
+        "pin:",
+        "otp",
+        "2fa",
+        "密码",
+        "口令",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
 pub fn secret(text: &str) -> bool {
     let t = text.to_lowercase();
     text.len() > 2048
@@ -132,6 +157,8 @@ fn legacy(mut data: &[u8]) -> Result<Vec<Record>> {
                 dir,
                 text,
                 pin: rest[4] != 0,
+                count: 1,
+                last_used: 0,
             })
         }
     }
@@ -166,8 +193,9 @@ pub fn change(dir: &Path, cmd: &str, action: &str) -> Result<Vec<Record>> {
         if secret(cmd) || !auto_ok {
             return Ok(vec![]);
         }
-        let pin = action == "add_manual"
-            || items.iter().any(|i| same(i) && i.text == cmd && i.pin);
+        let prev = items.iter().find(|i| same(i) && i.text == cmd);
+        let pin = action == "add_manual" || prev.is_some_and(|i| i.pin);
+        let count = prev.map_or(1, |i| i.count.max(1).saturating_add(1));
         items.retain(|i| !same(i) || i.text != cmd);
         items.insert(
             0,
@@ -175,6 +203,8 @@ pub fn change(dir: &Path, cmd: &str, action: &str) -> Result<Vec<Record>> {
                 dir: dir.clone(),
                 text: cmd.to_string(),
                 pin,
+                count,
+                last_used: now_secs(),
             },
         );
     }
@@ -192,14 +222,26 @@ pub fn change(dir: &Path, cmd: &str, action: &str) -> Result<Vec<Record>> {
         items.retain(|i| !same(i) || i.pin)
     }
     if action != "list" {
-        items.sort_by_key(|r| !r.pin);
+        items.sort_by(|a, b| {
+            b.pin
+                .cmp(&a.pin)
+                .then_with(|| b.count.cmp(&a.count))
+                .then_with(|| b.last_used.cmp(&a.last_used))
+        });
         items.truncate(500);
         crate::atomic(
             &root.join("native-history.dat"),
             &protect(&serde_json::to_vec(&items)?, true)?,
         )?;
     }
-    Ok(items.into_iter().filter(same).collect())
+    items.retain(same);
+    items.sort_by(|a, b| {
+        b.pin
+            .cmp(&a.pin)
+            .then_with(|| b.count.cmp(&a.count))
+            .then_with(|| b.last_used.cmp(&a.last_used))
+    });
+    Ok(items)
 }
 #[cfg(test)]
 mod tests {
@@ -220,6 +262,23 @@ mod tests {
     #[test]
     fn bad_input() {
         assert!(legacy(b"\xff\xff\xff").is_err())
+    }
+    #[test]
+    fn sorts_by_pin_count_then_recency() {
+        let mut items = vec![
+            Record { dir: "d".into(), text: "a".into(), pin: false, count: 2, last_used: 10 },
+            Record { dir: "d".into(), text: "b".into(), pin: false, count: 5, last_used: 5 },
+            Record { dir: "d".into(), text: "c".into(), pin: true, count: 1, last_used: 1 },
+        ];
+        items.sort_by(|a, b| {
+            b.pin
+                .cmp(&a.pin)
+                .then_with(|| b.count.cmp(&a.count))
+                .then_with(|| b.last_used.cmp(&a.last_used))
+        });
+        assert_eq!(items[0].text, "c");
+        assert_eq!(items[1].text, "b");
+        assert_eq!(items[2].text, "a");
     }
     #[test]
     #[cfg(windows)]

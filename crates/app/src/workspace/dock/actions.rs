@@ -58,7 +58,6 @@ pub(crate) struct Sheet {
     notice: String,
     _sub: Option<Subscription>,
     source: PathBuf,
-    peer: Option<PathBuf>,
     focus: FocusHandle,
     stop: Arc<AtomicBool>,
 }
@@ -232,7 +231,6 @@ impl Workspace {
                 checksums: Vec::new(),
                 disk: None,
                 source,
-                peer: None,
                 focus,
                 stop: Arc::new(AtomicBool::new(false)),
                 records: vec![],
@@ -613,6 +611,25 @@ impl Sheet {
             );
         }
         let mut list_card = sheet_section();
+        if !self.records.is_empty() {
+            list_card = list_card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(theme::type_caption(
+                        div()
+                            .text_color(theme::text_muted())
+                            .child(format!("{} {}", self.records.len(), l("history"))),
+                    ))
+                    .child(button(
+                        "cmd-clear-unpinned",
+                        l("cmd_clear"),
+                        false,
+                        cx.listener(|s, _, _, cx| s.update_history(String::new(), "clear", cx)),
+                    )),
+            );
+        }
         if self.records.is_empty() {
             list_card = list_card.child(
                 div()
@@ -626,6 +643,7 @@ impl Sheet {
                 let addr_cmd = cmd.clone();
                 let pin = cmd.clone();
                 let remove = cmd.clone();
+                let count = r.count;
                 list_card = list_card.child(
                     div()
                         .flex()
@@ -655,6 +673,17 @@ impl Sheet {
                                     s.send_cmd_to_terminal(cmd.clone(), w, cx);
                                 })),
                         )
+                        .when(count > 1, |d| {
+                            d.child(theme::type_caption(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(theme::r_row())
+                                    .bg(theme::signal_wash())
+                                    .text_color(theme::signal())
+                                    .child(format!("×{count}")),
+                            ))
+                        })
                         .child(button(
                             ("addr", idx),
                             l("cmd_addr"),

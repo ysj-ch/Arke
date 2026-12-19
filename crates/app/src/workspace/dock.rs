@@ -417,6 +417,11 @@ impl Workspace {
         let _ = w;
         Some(
             div()
+                .id("toolbox-popover")
+                .occlude()
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
                 .absolute()
                 .top(px(46.))
                 .right(px(96.))

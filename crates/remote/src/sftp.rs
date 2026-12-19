@@ -575,9 +575,6 @@ impl SftpConn {
         {
             return Err(RemoteError::Denied);
         }
-        if &self.revision(path).await? != base {
-            return Err(RemoteError::Exists);
-        }
         let channel = self
             .handle
             .channel_open_session()
@@ -592,6 +589,7 @@ impl SftpConn {
         let version = raw.init().await.map_err(sftp_error)?;
         let extension = "posix-rename@openssh.com";
         if !version.extensions.get(extension).is_some_and(|s| s == "1") {
+            let _ = raw.close_session();
             return Err(RemoteError::Denied);
         }
         let mut rnd = [0; 16];
@@ -622,11 +620,11 @@ impl SftpConn {
                 .set_metadata(&tmp, meta)
                 .await
                 .map_err(sftp_error)?;
-            let check = self.revision(&tmp).await?;
-            if check.bytes != content
-                || check.permissions != base.permissions
-                || check.owner != base.owner
-                || check.group != base.group
+            let tmp_info = self.sftp.symlink_metadata(&tmp).await.map_err(sftp_error)?;
+            if tmp_info.size != Some(content.len() as u64)
+                || tmp_info.permissions.map(|p| p & 0o7777) != Some(base.permissions)
+                || tmp_info.uid != Some(base.owner)
+                || tmp_info.gid != Some(base.group)
                 || &self.revision(path).await? != base
             {
                 return Err(RemoteError::Exists);

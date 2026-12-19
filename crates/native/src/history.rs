@@ -1,9 +1,9 @@
-//! Opt-in history. No terminal input or output is recorded.
+//! Opt-in command records. No keystroke stream or terminal transcript is stored.
 use anyhow::{Result, ensure};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::{fs, io::Read, path::Path};
-#[derive(Debug, Serialize, Deserialize, Clone)]
+use std::{fs, path::Path};
+#[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct Record {
     pub dir: String,
     pub text: String,
@@ -12,6 +12,9 @@ pub struct Record {
     pub count: u32,
     #[serde(default)]
     pub last_used: u64,
+    pub project: Option<String>,
+    pub success: Option<bool>,
+    pub millis: u64,
 }
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -20,24 +23,24 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 static GATE: Mutex<()> = Mutex::new(());
-/// Returns true when visible terminal prompt lines look like a password/secret request.
-pub fn is_password_prompt(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    [
-        "password",
-        "passphrase",
-        "pin:",
-        "otp",
-        "2fa",
-        "密码",
-        "口令",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
-}
 pub fn secret(text: &str) -> bool {
     let t = text.to_lowercase();
-    text.len() > 2048
+    let risky_p = t.split_whitespace().any(|s| {
+        s.starts_with("-p")
+            && !matches!(
+                s,
+                "-path" | "-literalpath" | "-parallel" | "-pretty" | "-profile"
+            )
+    }) && !matches!(
+        t.split_whitespace().next(),
+        Some("cargo" | "git" | "rustup" | "npm")
+    );
+    risky_p
+        || text.len() > 2048
+        || text.chars().count() > 512
+        || text
+            .chars()
+            .any(|c| matches!(c,'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
         || text.trim().is_empty()
         || text.chars().any(char::is_control)
         || [
@@ -54,8 +57,19 @@ pub fn secret(text: &str) -> bool {
             "private-key",
             "access_key",
             "cookie",
+            "private_key",
+            "client_secret",
+            "ssh-rsa",
+            "ssh-ed25519",
+            "--header",
+            " -h ",
+            "otp=",
+            "pwd=",
+            "口令",
+            "令牌",
+            "read-host",
+            "arkepreviousdir",
             "://",
-            " -p",
             " -u",
             " /p",
             " /user:",
@@ -120,165 +134,289 @@ fn protect(data: &[u8], save: bool) -> Result<Vec<u8>> {
 fn protect(_: &[u8], _: bool) -> Result<Vec<u8>> {
     anyhow::bail!("DPAPI unavailable")
 }
-fn legacy(mut data: &[u8]) -> Result<Vec<Record>> {
-    fn take(b: &mut &[u8]) -> Result<String> {
-        let mut size = 0usize;
-        for offset in [0, 7, 14, 21] {
-            let mut x = [0];
-            b.read_exact(&mut x)?;
-            size |= usize::from(x[0] & 127) << offset;
-            if x[0] < 128 {
-                ensure!(size <= 65536 && size <= b.len(), "invalid length");
-                let (v, tail) = b.split_at(size);
-                *b = tail;
-                return Ok(String::from_utf8(v.to_vec())?);
-            }
-        }
-        anyhow::bail!("invalid record")
-    }
-    ensure!(take(&mut data)? == "ArkeTools/1", "unknown format");
-    let mut n = [0; 4];
-    data.read_exact(&mut n)?;
-    let n = u32::from_le_bytes(n);
-    ensure!(n <= 720, "invalid count");
-    let mut items = vec![];
-    for _ in 0..n {
-        let _id = take(&mut data)?;
-        let kind = take(&mut data)?;
-        let dir = take(&mut data)?;
-        let _scope = take(&mut data)?;
-        let text = take(&mut data)?;
-        take(&mut data)?;
-        take(&mut data)?;
-        let mut rest = [0; 13];
-        data.read_exact(&mut rest)?;
-        if kind == "cmd" && !secret(&text) {
-            items.push(Record {
-                dir,
-                text,
-                pin: rest[4] != 0,
-                count: 1,
-                last_used: 0,
-            })
-        }
-    }
-    items.reverse();
-    Ok(items)
+const FILE: &str = "native-commands-v2.dat";
+const TTL: u64 = 180 * 24 * 60 * 60;
+
+fn project(dir: &Path) -> Option<String> {
+    dir.ancestors()
+        .filter(|p| p.parent().is_some())
+        .find(|p| {
+            [
+                ".git",
+                ".svn",
+                "SConstruct",
+                "CMakeLists.txt",
+                "Cargo.toml",
+                "pyproject.toml",
+            ]
+            .iter()
+            .any(|marker| crate::term::safe_entry(&p.join(marker)))
+        })
+        .and_then(Path::to_str)
+        .map(str::to_owned)
+}
+fn prune(items: &mut Vec<Record>, now: u64) {
+    items.retain(|r| !secret(&r.text) && (r.pin || now.saturating_sub(r.last_used) <= TTL));
+    items.sort_by_key(|r| std::cmp::Reverse((r.pin, r.last_used, r.count)));
+    items.truncate(500);
 }
 fn read(root: &Path) -> Result<Vec<Record>> {
-    let file = root.join("native-history.dat");
-    if file.exists() {
-        return Ok(serde_json::from_slice(&protect(&fs::read(file)?, false)?)?);
-    }
-    let old = root.join("records.bin");
-    if old.exists() {
-        return legacy(&protect(&fs::read(old)?, false)?);
-    }
-    Ok(vec![])
+    let file = root.join(FILE);
+    let meta = match fs::symlink_metadata(&file) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(
+        meta.len() <= 8388608 && crate::term::safe_entry(&file),
+        "invalid history file"
+    );
+    Ok(serde_json::from_slice(&protect(&fs::read(file)?, false)?)?)
 }
-pub fn change(dir: &Path, cmd: &str, action: &str) -> Result<Vec<Record>> {
-    let _lock = GATE.lock();
-    let root = crate::state();
-    let dir = dir.to_string_lossy().to_string();
-    let mut items = read(&root)?;
-    let same = |r: &Record| r.dir.eq_ignore_ascii_case(&dir);
-    if action == "add" || action == "add_setting" || action == "add_manual" {
-        let auto_ok = action == "add_manual"
-            || (action == "add_setting" && crate::enabled("commands", true))
-            || (crate::enabled("commands", true)
-                && crate::get(
-                    &fs::read_to_string(crate::base().join("network.ini")).unwrap_or_default(),
-                    "history",
-                ) == "1");
-        if secret(cmd) || !auto_ok {
-            return Ok(vec![]);
-        }
-        let prev = items.iter().find(|i| same(i) && i.text == cmd);
-        let pin = action == "add_manual" || prev.is_some_and(|i| i.pin);
-        let count = prev.map_or(1, |i| i.count.max(1).saturating_add(1));
-        items.retain(|i| !same(i) || i.text != cmd);
-        items.insert(
-            0,
-            Record {
-                dir: dir.clone(),
-                text: cmd.to_string(),
-                pin,
-                count,
+fn save(root: &Path, items: &[Record]) -> Result<()> {
+    Ok(crate::atomic(
+        &root.join(FILE),
+        &protect(&serde_json::to_vec(items)?, true)?,
+    )?)
+}
+fn apply(
+    items: &mut Vec<Record>,
+    dir: &str,
+    cmd: &str,
+    action: &str,
+    status: Option<(bool, u64)>,
+) -> Result<()> {
+    let same = |r: &Record| r.dir.eq_ignore_ascii_case(dir);
+    let matches = |r: &Record| same(r) && r.text == cmd;
+    match action {
+        "capture" | "add_manual" => {
+            ensure!(!secret(cmd), "invalid command");
+            let manual = action == "add_manual";
+            let prev = items
+                .iter()
+                .position(matches)
+                .map(|i| items.remove(i))
+                .unwrap_or_default();
+            let mut item = Record {
+                dir: dir.to_owned(),
+                text: cmd.to_owned(),
+                pin: manual || prev.pin,
+                project: project(Path::new(dir)),
                 last_used: now_secs(),
-            },
-        );
-    }
-    if action == "pin" {
-        for i in &mut items {
-            if same(i) && i.text == cmd {
-                i.pin = !i.pin
+                ..prev
+            };
+            if !manual {
+                item.count = item.count.saturating_add(1);
+                item.success = status.map(|v| v.0);
+                item.millis = status.map_or(0, |v| v.1);
+            }
+            items.insert(0, item);
+        }
+        "pin" => {
+            if let Some(r) = items.iter_mut().find(|r| matches(r)) {
+                r.pin = !r.pin
             }
         }
+        "clear" => items.retain(|r| !same(r) || r.pin),
+        "remove" => items.retain(|r| !matches(r)),
+        "list" => (),
+        _ => anyhow::bail!("invalid history operation"),
     }
-    if action == "remove" {
-        items.retain(|i| !same(i) || i.text != cmd)
+    Ok(())
+}
+
+fn access(dir: &Path, cmd: &str, action: &str, status: Option<(bool, u64)>) -> Result<Vec<Record>> {
+    crate::term::safe_local(dir)?;
+    ensure!(dir.is_dir(), "invalid folder");
+    let dir = dir
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("invalid folder"))?;
+    let _guard = GATE.lock();
+    let root = crate::state();
+    // Validate every existing ancestor before creating or reading the store.
+    for (index, parent) in root
+        .ancestors()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .enumerate()
+    {
+        if index == 0 {
+            crate::term::safe_local(parent)?;
+            continue;
+        }
+        match fs::symlink_metadata(parent) {
+            Ok(_) => crate::term::safe_local(parent)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
+        }
     }
-    if action == "clear" {
-        items.retain(|i| !same(i) || i.pin)
+    let mut items = read(&root)?;
+    let old = items.len();
+    prune(&mut items, now_secs());
+    apply(&mut items, dir, cmd, action, status)?;
+    if action != "list" || old != items.len() {
+        prune(&mut items, now_secs());
+        save(&root, &items)?;
     }
-    if action != "list" {
-        items.sort_by(|a, b| {
-            b.pin
-                .cmp(&a.pin)
-                .then_with(|| b.count.cmp(&a.count))
-                .then_with(|| b.last_used.cmp(&a.last_used))
-        });
-        items.truncate(500);
-        crate::atomic(
-            &root.join("native-history.dat"),
-            &protect(&serde_json::to_vec(&items)?, true)?,
-        )?;
-    }
-    items.retain(same);
-    items.sort_by(|a, b| {
-        b.pin
-            .cmp(&a.pin)
-            .then_with(|| b.count.cmp(&a.count))
-            .then_with(|| b.last_used.cmp(&a.last_used))
-    });
     Ok(items)
+}
+pub fn record(dir: &Path, cmd: &str, status: Option<(bool, u64)>) -> Result<()> {
+    if !crate::enabled("commands", true) || secret(cmd) || cmd.starts_with(char::is_whitespace) {
+        return Ok(());
+    }
+    access(dir, cmd, "capture", status).map(|_| ())
+}
+pub fn change(dir: &Path, cmd: &str, action: &str) -> Result<Vec<Record>> {
+    ensure!(action != "capture", "invalid history operation");
+    let mut items = access(dir, cmd, action, None)?;
+    items.retain(|r| r.dir.eq_ignore_ascii_case(&dir.to_string_lossy()));
+    Ok(items)
+}
+fn ranked(
+    mut items: Vec<Record>,
+    dir: &str,
+    root: Option<&str>,
+    query: &str,
+    global: bool,
+) -> Vec<Record> {
+    let scope = |r: &Record| {
+        if r.dir.eq_ignore_ascii_case(dir) {
+            0
+        } else if root
+            .zip(r.project.as_deref())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            1
+        } else {
+            2
+        }
+    };
+    let query = query.trim().to_lowercase();
+    items.retain(|r| (global || scope(r) < 2) && r.text.to_lowercase().contains(&query));
+    items.sort_by_key(|r| {
+        (
+            scope(r),
+            !r.pin,
+            !r.text.to_lowercase().starts_with(&query),
+            r.success == Some(false),
+            std::cmp::Reverse((r.last_used / 86400, r.count, r.last_used)),
+        )
+    });
+    let mut seen = std::collections::HashSet::new();
+    items.retain(|r| seen.insert(r.text.clone()));
+    items.truncate(8);
+    items
+}
+pub fn suggest(dir: &Path, query: &str, same_project: bool, global: bool) -> Result<Vec<Record>> {
+    let items = access(dir, "", "list", None)?;
+    let root = if same_project { project(dir) } else { None };
+    Ok(ranked(
+        items,
+        &dir.to_string_lossy(),
+        root.as_deref(),
+        query,
+        global,
+    ))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn hidden() {
-        for secret_line in [
+        for line in [
             "curl --token a",
             "pass=x",
             "echo sk-xxx",
             "ls\nls",
             "git https://user@host",
+            "echo \u{202e}a",
+            "Read-Host -AsSecureString",
+            "aws_secret_access_key=x",
+            "cookie=X",
+            "pwd=123",
+            "git -c http.extraheader=Authorization",
         ] {
-            assert!(secret(secret_line))
+            assert!(secret(line));
         }
-        assert!(!secret("scons -j4"))
+        assert!(!secret("scons -j4"));
+        assert!(!secret("cargo test -p arke-native"));
+        assert!(secret("mysql -pxxx"));
+        assert!(secret("mysql -p xxx"));
     }
     #[test]
-    fn bad_input() {
-        assert!(legacy(b"\xff\xff\xff").is_err())
+    fn directory_scope_pin_count_and_retention() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_str().unwrap();
+        let mut items = vec![];
+        for ok in [false, true] {
+            apply(&mut items, dir, "scons", "capture", Some((ok, 12))).unwrap();
+        }
+        assert_eq!(
+            (
+                items.len(),
+                items[0].count,
+                items[0].success,
+                items[0].millis
+            ),
+            (1, 2, Some(true), 12)
+        );
+        apply(&mut items, dir, "scons", "pin", None).unwrap();
+        apply(&mut items, dir, "other", "capture", None).unwrap();
+        apply(&mut items, dir, "", "clear", None).unwrap();
+        assert_eq!(items.len(), 1);
+        apply(&mut items, dir, "old", "capture", None).unwrap();
+        prune(&mut items, now_secs() + TTL + 1);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].pin);
+        apply(&mut items, dir, "scons", "remove", None).unwrap();
+        assert!(items.is_empty());
+        assert!(apply(&mut items, dir, "ls", "add", None).is_err());
     }
     #[test]
-    fn sorts_by_pin_count_then_recency() {
-        let mut items = vec![
-            Record { dir: "d".into(), text: "a".into(), pin: false, count: 2, last_used: 10 },
-            Record { dir: "d".into(), text: "b".into(), pin: false, count: 5, last_used: 5 },
-            Record { dir: "d".into(), text: "c".into(), pin: true, count: 1, last_used: 1 },
-        ];
-        items.sort_by(|a, b| {
-            b.pin
-                .cmp(&a.pin)
-                .then_with(|| b.count.cmp(&a.count))
-                .then_with(|| b.last_used.cmp(&a.last_used))
-        });
-        assert_eq!(items[0].text, "c");
-        assert_eq!(items[1].text, "b");
-        assert_eq!(items[2].text, "a");
+    fn project_ranking_never_blends_duplicates_or_other_scopes() {
+        let items = ["D", "P", "X", "D"]
+            .into_iter()
+            .map(|name| Record {
+                dir: name.into(),
+                text: format!("git {name}"),
+                pin: name == "X",
+                project: Some(if name == "X" { "other" } else { "proj" }.into()),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ranked(items.clone(), "d", None, "gi", false).len(), 1);
+        let rows = ranked(items.clone(), "d", Some("proj"), "GIT", false);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].dir, "D");
+        assert_eq!(rows[1].dir, "P");
+        assert_eq!(
+            ranked(items.clone(), "d", Some("proj"), "git", true).len(),
+            3
+        );
+        assert!(ranked(items, "d", None, "none", true).is_empty());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn private_store_ignores_old_files_and_fails_closed_on_damage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for old in ["native-history.dat", "records.bin"] {
+            fs::write(root.join(old), b"untouched").unwrap();
+        }
+        assert!(read(root).unwrap().is_empty());
+        save(
+            root,
+            &[Record {
+                text: "scons".into(),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        assert_eq!(read(root).unwrap()[0].text, "scons");
+        fs::write(root.join(FILE), b"corrupt").unwrap();
+        assert!(read(root).is_err());
+        assert_eq!(fs::read(root.join("records.bin")).unwrap(), b"untouched");
     }
     #[test]
     #[cfg(windows)]

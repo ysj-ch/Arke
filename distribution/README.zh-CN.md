@@ -7,8 +7,8 @@
 ```powershell
 python distribution/regression.py --repeat 20
 python distribution/build.py --network-max manual --network-default manual
-python distribution/test_package.py dist/ysj/Arke-0.13.2-ysj.5-x64-manual-setup.exe
-./distribution/smoke.ps1 -Installer dist/ysj/Arke-0.13.2-ysj.5-x64-manual-setup.exe
+python distribution/test_package.py dist/ysj/Arke-0.13.2-ysj.6-x64-manual-setup.exe
+./distribution/smoke.ps1 -Installer dist/ysj/Arke-0.13.2-ysj.6-x64-manual-setup.exe
 ```
 
 编译上限和安装默认值按 offline、intranet、manual 排序，默认值不得超过上限。使用 --reuse 时将校验已编译程序的版本、上限和源码提交。无 Git 的源码归档请直接编译。安装界面只提供上限以内的模式。升级会读取旧配置并按上限收紧。

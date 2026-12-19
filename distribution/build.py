@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = '0.13.2-ysj.5'
+VERSION = '0.13.2-ysj.6'
 MODES = ('offline', 'intranet', 'manual')
 MAGIC = b'ARKEN5!\n'
 

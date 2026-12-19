@@ -43,8 +43,7 @@ pub fn safe_entry(p: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        std::fs::symlink_metadata(p)
-            .is_ok_and(|m| m.file_attributes() & UNSAFE_ATTRS == 0)
+        std::fs::symlink_metadata(p).is_ok_and(|m| m.file_attributes() & UNSAFE_ATTRS == 0)
     }
     #[cfg(not(windows))]
     {
@@ -127,17 +126,25 @@ pub fn system_exe(rel: &str) -> PathBuf {
     }
     PathBuf::from(r"C:\Windows\System32").join(rel)
 }
-pub fn local(kind: &str, dir: &Path, token: &str, rx: Input, tx: Output) -> Result<()> {
+pub fn local(
+    kind: &str,
+    dir: &Path,
+    token: &str,
+    capture: bool,
+    rx: Input,
+    tx: Output,
+) -> Result<()> {
     ensure!(
         crate::enabled("commands", true),
         "请启用本地终端和手动联网模式"
     );
-    local_inner(kind, dir, token, rx, tx, true)
+    local_inner(kind, dir, token, capture, rx, tx, true)
 }
 fn local_inner(
     kind: &str,
     dir: &Path,
     token: &str,
+    capture: bool,
     rx: Input,
     tx: Output,
     enforce: bool,
@@ -163,6 +170,14 @@ fn local_inner(
             "WSL" => "wsl.exe",
             _ => anyhow::bail!("未知终端"),
         })
+    };
+    #[cfg(test)]
+    let exe = if kind == "PowerShell" && !enforce {
+        std::env::var_os("ARKE_TEST_PWSH")
+            .map(PathBuf::from)
+            .unwrap_or(exe)
+    } else {
+        exe
     };
     ensure!(exe.is_file(), "未安装该终端");
     let mut cmd = CommandBuilder::new(&exe);
@@ -202,7 +217,11 @@ fn local_inner(
                 "invalid session"
             );
             cmd.args(["-NoLogo", "-NoProfile", "-NoExit", "-Command"]);
-            cmd.arg(format!(r"function global:prompt {{ if ($pwd.Provider.Name -eq 'FileSystem') {{ [Console]::Write(([string][char]27)+']7;file://{token}/'+$pwd.ProviderPath.Replace('\','/')+[char]7) }}; 'PS '+$pwd.Path+'> ' }}"))
+            if capture && !token.is_empty() {
+                cmd.arg(include_str!("prompt.ps1").replace("__TOKEN__", token))
+            } else {
+                cmd.arg(format!(r"function global:prompt {{ if ($pwd.Provider.Name -eq 'FileSystem') {{ [Console]::Write(([string][char]27)+']7;file://{token}/'+$pwd.ProviderPath.Replace('\','/')+[char]7) }}; 'PS '+$pwd.Path+'> ' }}"))
+            }
         }
     }
     let pair = portable_pty::native_pty_system().openpty(size(92, 16))?;
@@ -307,11 +326,78 @@ pub fn ports() -> Vec<String> {
         .map(|p| p.port_name)
         .collect()
 }
+/// Insert only after an explicit click. No control characters or trailing Enter.
+pub fn shell_hook(shell: &str, token: &str) -> Option<String> {
+    if token.len() != 33 || !token.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let src = match shell {
+        "Bash" => include_str!("session.bash"),
+        "Zsh" => include_str!("session.zsh"),
+        _ => return None,
+    };
+    let text = format!(
+        " {}",
+        src.lines()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace("__TOKEN__", token)
+    );
+    (!text.chars().any(char::is_control)).then_some(text)
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Executed {
+    pub dir: String,
+    pub text: String,
+    pub success: bool,
+    pub millis: u64,
+}
+
+fn decode_command(payload: &str) -> Option<(u64, Executed)> {
+    use base64::Engine;
+    let decode =
+        |s: &str| String::from_utf8(base64::engine::general_purpose::STANDARD.decode(s).ok()?).ok();
+    let mut parts = payload.split(':');
+    let seq = parts.next()?.parse().ok()?;
+    let success = match parts.next()? {
+        "1" => true,
+        "0" => false,
+        _ => return None,
+    };
+    let millis = parts.next()?.parse().ok()?;
+    let dir = decode(parts.next()?)?;
+    let text = decode(parts.next()?)?;
+    if parts.next().is_some()
+        || dir.is_empty()
+        || dir.len() > 4096
+        || dir.chars().any(char::is_control)
+        || crate::history::secret(&text)
+        || text.starts_with(char::is_whitespace)
+        || text.starts_with("Set-Location -LiteralPath ")
+    {
+        return None;
+    }
+    Some((
+        seq,
+        Executed {
+            dir,
+            text,
+            success,
+            millis,
+        },
+    ))
+}
 #[derive(Default)]
 pub struct Prompt {
     pub token: String,
     pub path: Option<String>,
     pub answer: Option<Vec<u8>>,
+    pub capture: bool,
+    pub suppress: bool,
+    pub completed: Vec<Executed>,
+    pub seq: u64,
+    pub unix_dir: Option<String>,
 }
 impl vt100::Callbacks for Prompt {
     fn unhandled_csi(
@@ -331,7 +417,36 @@ impl vt100::Callbacks for Prompt {
         if self.token.is_empty() || params.first().copied() != Some(b"7") {
             return;
         }
+        if params.iter().map(|s| s.len()).sum::<usize>() > 8192 {
+            return;
+        }
         let bytes = params[1..].join(&b';');
+        if self.capture
+            && let Ok(value) = std::str::from_utf8(&bytes)
+            && let Some(payload) = value.strip_prefix(&format!("file://{}.pwd/", self.token))
+        {
+            use base64::Engine;
+            self.unix_dir = base64::engine::general_purpose::STANDARD
+                .decode(payload)
+                .ok()
+                .and_then(|d| String::from_utf8(d).ok())
+                .filter(|s| {
+                    s.starts_with('/') && s.len() <= 4096 && !s.chars().any(char::is_control)
+                });
+            return;
+        }
+        if self.capture
+            && !self.suppress
+            && self.completed.len() < 8
+            && let Ok(value) = std::str::from_utf8(&bytes)
+            && let Some(payload) = value.strip_prefix(&format!("file://{}.cmd/", self.token))
+            && let Some((seq, event)) = decode_command(payload)
+            && seq > self.seq
+        {
+            self.seq = seq;
+            self.completed.push(event);
+            return;
+        }
         if let Ok(value) = std::str::from_utf8(&bytes)
             && let Some(s) = value.strip_prefix(&format!("file://{}/", self.token))
             && s.len() <= 4096
@@ -366,6 +481,72 @@ mod tests {
         }
     }
     #[test]
+    fn hook_cannot_self_submit_or_use_arbitrary_shells() {
+        let token = "a".repeat(33);
+        for kind in ["Bash", "Zsh"] {
+            let hook = shell_hook(kind, &token).unwrap();
+            assert!(!hook.chars().any(char::is_control));
+            assert!(hook.contains(&token));
+            assert!(!hook.contains("__TOKEN__"));
+        }
+        for kind in ["CMD", "SSH", "COM1", "PowerShell"] {
+            assert!(shell_hook(kind, &token).is_none())
+        }
+        assert!(shell_hook("Bash", &" ".repeat(33)).is_none());
+        let mut p = vt100::Parser::new_with_callbacks(
+            8,
+            80,
+            0,
+            Prompt {
+                token: "r".into(),
+                capture: true,
+                ..Default::default()
+            },
+        );
+        p.process(b"\x1b]7;file://r.pwd/L3RtcA==\x07");
+        assert_eq!(p.callbacks().unix_dir.as_deref(), Some("/tmp"));
+        assert!(p.callbacks().path.is_none());
+    }
+    #[test]
+    fn only_new_valid_frames_from_enabled_session() {
+        let mut p = vt100::Parser::new_with_callbacks(
+            8,
+            80,
+            0,
+            Prompt {
+                token: "a".into(),
+                ..Default::default()
+            },
+        );
+        let frame = b"\x1b]7;file://a.cmd/3:0:24:Qzpc:eA==\x07";
+        p.process(frame);
+        assert!(p.callbacks().completed.is_empty());
+        p.callbacks_mut().capture = true;
+        for b in frame {
+            p.process(&[*b]);
+        }
+        p.process(frame);
+        p.process(b"\x1b]7;file://a.cmd/4:1:50:Qzpc:dG9rZW4=\x07\x1b]7;file://bad.cmd/5:1:24:Qzpc:eA==\x07");
+        assert_eq!(
+            p.callbacks().completed,
+            vec![Executed {
+                dir: "C:\\".into(),
+                text: "x".into(),
+                success: false,
+                millis: 24
+            }]
+        );
+        for bad in [
+            "2:1:1:Qzpc:YQo=",
+            "2:2:0:Qzpc:eA==",
+            "x",
+            "2:1:0::eA==",
+            "2:1:0:Qzpc:***",
+        ] {
+            assert!(decode_command(bad).is_none());
+        }
+    }
+    #[test]
     fn fragmented_and_untrusted() {
         let mut p = vt100::Parser::new_with_callbacks(
             8,
@@ -375,6 +556,8 @@ mod tests {
                 token: "ok".into(),
                 path: None,
                 answer: None,
+                capture: true,
+                ..Default::default()
             },
         );
         p.process(b"\x1b]7;file://bad/abc\x07\x1b]52;c;aaaa\x07");
@@ -387,13 +570,79 @@ mod tests {
     }
     #[test]
     #[cfg(windows)]
+    fn live_submitted_commands_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("child");
+        std::fs::create_dir(&sub).unwrap();
+        for capture in [true, false] {
+            let (tx, rx) = flume::bounded(32);
+            let (out, read) = flume::bounded(64);
+            let path = tmp.path().to_owned();
+            let worker = thread::spawn(move || {
+                local_inner("PowerShell", &path, "probe", capture, rx, out, false)
+            });
+            let mut p = vt100::Parser::new_with_callbacks(
+                16,
+                92,
+                400,
+                Prompt {
+                    token: "probe".into(),
+                    capture,
+                    ..Default::default()
+                },
+            );
+            let commands = [
+                "cd child",
+                "Write-Output 'password=redacted'",
+                "Write-Error 'expected'",
+                "Write-Output 'ok'",
+            ];
+            let mut i = 0;
+            let started = std::time::Instant::now();
+            while started.elapsed().as_secs() < 20 {
+                if let Ok(data) = read.recv_timeout(Duration::from_millis(200)) {
+                    p.process(&data);
+                    if let Some(d) = p.callbacks_mut().answer.take() {
+                        tx.send((d, 0, 0)).unwrap();
+                    }
+                    if p.callbacks_mut().path.take().is_some() {
+                        if i == commands.len() {
+                            break;
+                        }
+                        tx.send((format!("{}\r", commands[i]).into_bytes(), 0, 0))
+                            .unwrap();
+                        i += 1;
+                    }
+                }
+            }
+            drop(tx);
+            drop(read);
+            worker.join().unwrap().unwrap();
+            assert_eq!(i, commands.len());
+            let events = &p.callbacks().completed;
+            if capture {
+                assert_eq!(
+                    events.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(),
+                    vec![commands[0], commands[2], commands[3]]
+                );
+                assert_eq!(Path::new(&events[0].dir), tmp.path());
+                assert_eq!(Path::new(&events[1].dir), sub);
+                assert!(!events[1].success);
+                assert!(events[2].success);
+            } else {
+                assert!(events.is_empty());
+            }
+        }
+    }
+    #[test]
+    #[cfg(windows)]
     fn live_pty() {
         let folder = tempfile::tempdir().unwrap();
         for kind in ["PowerShell", "CMD"] {
             let (tx, rx) = flume::bounded(16);
             let (out, read) = flume::bounded(80);
             let path = folder.path().to_owned();
-            let t = thread::spawn(move || local_inner(kind, &path, "probe", rx, out, false));
+            let t = thread::spawn(move || local_inner(kind, &path, "probe", true, rx, out, false));
             let mut p = vt100::Parser::new_with_callbacks(
                 16,
                 92,
@@ -402,6 +651,8 @@ mod tests {
                     token: "probe".into(),
                     path: None,
                     answer: None,
+                    capture: true,
+                    ..Default::default()
                 },
             );
             let start = std::time::Instant::now();
@@ -432,9 +683,25 @@ mod tests {
                     ))
                     .unwrap();
                 }
-                if p.screen().contents().contains("4158") {
+                if p.screen().contents().contains("4158")
+                    && (kind == "CMD" || !p.callbacks().completed.is_empty())
+                {
                     break;
                 }
+            }
+            if kind == "PowerShell" {
+                assert_eq!(
+                    p.callbacks().completed.len(),
+                    1,
+                    "{}",
+                    p.screen().contents()
+                );
+                let evt = &p.callbacks().completed[0];
+                assert_eq!(evt.text, "Write-Output (42*99)");
+                assert_eq!(Path::new(&evt.dir), folder.path());
+                assert!(evt.success);
+            } else {
+                assert!(p.callbacks().completed.is_empty());
             }
             drop(tx);
             drop(read);

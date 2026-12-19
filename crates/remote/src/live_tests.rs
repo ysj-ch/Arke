@@ -389,3 +389,78 @@ fn terminal_reuses_authenticated_connection_and_stops_on_disconnect() {
     assert!(screen.is_disconnected());
     worker.join().unwrap().unwrap();
 }
+
+#[test]
+fn cancelled_upload_preserves_old_and_racing_files() {
+    use crate::TransferSink;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Cancel(AtomicBool);
+    impl TransferSink for Cancel {
+        fn cancelled(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn add_bytes(&self, _: u64) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let (root, _keep) = temp_dir("stage");
+    let (cache, _guard) = temp_dir("stage-cache");
+    let port = serve(root.clone(), 31);
+    let hub = remotes(&cache);
+    let url = RemoteUrl::from_path(Path::new(&format!("sftp://{USER}@127.0.0.1:{port}/"))).unwrap();
+    if let Err(RemoteError::HostKeyUnknown(key)) = hub.list(&url) {
+        hub.trust(&key).unwrap()
+    } else {
+        panic!("pin required")
+    }
+    hub.sign_in(&url, Some(PASSWORD.into()), false).unwrap();
+    let file = root.join("work.txt");
+    std::fs::write(&file, b"original").unwrap();
+    let data = vec![7u8; 1_048_576];
+    let send = |name: &str, sink: &dyn TransferSink| {
+        hub.upload_file(
+            Path::new("sample"),
+            &url.join(name),
+            &mut data.as_slice(),
+            data.len() as u64,
+            sink,
+        )
+    };
+    let cancel = Cancel(AtomicBool::new(false));
+    assert!(matches!(
+        send("work.txt", &cancel),
+        Err(RemoteError::Exists)
+    ));
+    assert_eq!(std::fs::read(&file).unwrap(), b"original");
+    assert!(matches!(
+        send("new.txt", &cancel),
+        Err(RemoteError::Cancelled)
+    ));
+    assert!(!root.join("new.txt").exists());
+    struct Concurrent(PathBuf);
+    impl TransferSink for Concurrent {
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn add_bytes(&self, _: u64) {
+            std::fs::write(&self.0, b"independent").unwrap();
+        }
+    }
+    let other = root.join("other.txt");
+    assert!(matches!(
+        send("other.txt", &Concurrent(other.clone())),
+        Err(RemoteError::Exists)
+    ));
+    assert_eq!(std::fs::read(other).unwrap(), b"independent");
+    assert!(
+        hub.upload_file(
+            Path::new("sample"),
+            &url.join("short"),
+            &mut &b"x"[..],
+            3,
+            &NoProgress
+        )
+        .is_err()
+    );
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
+}

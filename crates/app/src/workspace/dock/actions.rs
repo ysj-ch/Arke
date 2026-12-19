@@ -208,8 +208,8 @@ impl Workspace {
                 .then(|| cx.new(|cx| TextInput::new(l("hash_compare"), cx)));
             let sub = if let Some(input) = &cmd_input {
                 Some(cx.subscribe(input, |s: &mut Sheet, _, e: &InputEvent, cx| {
-                    if matches!(e, InputEvent::Confirm) {
-                        s.add_manual_command(cx);
+                    if matches!(e, InputEvent::Changed) {
+                        cx.notify();
                     }
                 }))
             } else {
@@ -403,7 +403,7 @@ impl Sheet {
     fn send_cmd_to_terminal(&self, cmd: String, w: &mut Window, cx: &mut Context<Self>) {
         let _ = self.owner.update(cx, |s, cx| {
             s.dock.view = None;
-            s.send_to_terminal(cmd, w, cx);
+            s.send_to_terminal(&self.source, cmd, w, cx);
         });
     }
 
@@ -549,9 +549,8 @@ impl Sheet {
             col = col.child(c);
         }
         if !status_lines.is_empty() {
-            let mut c = sheet_section().child(theme::type_card_heading(
-                div().child(l("project_status")),
-            ));
+            let mut c =
+                sheet_section().child(theme::type_card_heading(div().child(l("project_status"))));
             for s in status_lines.into_iter().take(200) {
                 let badge_bg = if s.starts_with("D ") || s.starts_with(" D") {
                     Some(theme::danger_wash(false))
@@ -618,9 +617,11 @@ impl Sheet {
                     .items_center()
                     .justify_between()
                     .child(theme::type_caption(
-                        div()
-                            .text_color(theme::text_muted())
-                            .child(format!("{} {}", self.records.len(), l("history"))),
+                        div().text_color(theme::text_muted()).child(format!(
+                            "{} {}",
+                            self.records.len(),
+                            l("history")
+                        )),
                     ))
                     .child(button(
                         "cmd-clear-unpinned",
@@ -638,7 +639,18 @@ impl Sheet {
                     .child(l("cmd_empty")),
             );
         } else {
-            for (idx, r) in self.records.iter().enumerate().take(500) {
+            let query = self
+                .cmd_input
+                .as_ref()
+                .map(|input| input.read(cx).text().trim().to_lowercase())
+                .unwrap_or_default();
+            for (idx, r) in self
+                .records
+                .iter()
+                .filter(|r| r.text.to_lowercase().contains(&query))
+                .enumerate()
+                .take(500)
+            {
                 let cmd = r.text.clone();
                 let addr_cmd = cmd.clone();
                 let pin = cmd.clone();
@@ -673,6 +685,15 @@ impl Sheet {
                                     s.send_cmd_to_terminal(cmd.clone(), w, cx);
                                 })),
                         )
+                        .when_some(r.success, |d, ok| {
+                            d.child(theme::type_caption(
+                                div().text_color(theme::text_muted()).child(format!(
+                                    "{} {} ms",
+                                    if ok { "✓" } else { "×" },
+                                    r.millis
+                                )),
+                            ))
+                        })
                         .when(count > 1, |d| {
                             d.child(theme::type_caption(
                                 div()
@@ -724,26 +745,31 @@ impl Sheet {
             }
         };
         let mut col = div().flex().flex_col().gap(theme::s_12()).pb(theme::s_12());
-        col = col.child(sheet_section().child(
-            div()
-                .flex()
-                .items_center()
-                .gap(theme::s_12())
-                .child(theme::type_card_heading(div().child(fmt(report.total_bytes))))
-                .child(theme::type_caption(
-                    div().text_color(theme::text_muted()).child(format!(
-                        "{} {}{}",
-                        report.files,
-                        l("disk_files"),
-                        if report.truncated {
-                            format!("  {}", l("disk_truncated"))
-                        } else {
-                            String::new()
-                        }
+        col = col.child(
+            sheet_section().child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme::s_12())
+                    .child(theme::type_card_heading(
+                        div().child(fmt(report.total_bytes)),
+                    ))
+                    .child(theme::type_caption(
+                        div().text_color(theme::text_muted()).child(format!(
+                            "{} {}{}",
+                            report.files,
+                            l("disk_files"),
+                            if report.truncated {
+                                format!("  {}", l("disk_truncated"))
+                            } else {
+                                String::new()
+                            }
+                        )),
                     )),
-                )),
-        ));
-        let mut dirs_card = sheet_section().child(theme::type_card_heading(div().child(l("disk_folders"))));
+            ),
+        );
+        let mut dirs_card =
+            sheet_section().child(theme::type_card_heading(div().child(l("disk_folders"))));
         for (i, (bytes, path)) in report.folders.iter().enumerate() {
             let pct = (*bytes as f64 / total).clamp(0., 1.);
             let target = path.clone();
@@ -802,7 +828,8 @@ impl Sheet {
             );
         }
         col = col.child(dirs_card);
-        let mut files_card = sheet_section().child(theme::type_card_heading(div().child(l("disk_largest"))));
+        let mut files_card =
+            sheet_section().child(theme::type_card_heading(div().child(l("disk_largest"))));
         for (i, (bytes, path)) in report.largest.iter().enumerate() {
             let pct = (*bytes as f64 / total).clamp(0., 1.);
             let parent = path.parent().map(Path::to_owned);

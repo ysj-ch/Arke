@@ -201,16 +201,18 @@ pub fn disk_report(dir: &Path, stop: &AtomicBool) -> Result<DiskReport> {
             } else {
                 dir.to_owned()
             };
-            *folder_totals.entry(key).or_insert(0) =
-                folder_totals.get(&key).copied().unwrap_or(0).saturating_add(size);
+            *folder_totals.entry(key).or_insert(0) = folder_totals
+                .get(&key)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(size);
         }
         rows.push((size, path));
     }
     let files = rows.len();
     rows.sort_unstable_by(|a, b| b.0.cmp(&a.0));
     rows.truncate(250);
-    let mut folders: Vec<(u64, PathBuf)> =
-        folder_totals.into_iter().map(|(p, b)| (b, p)).collect();
+    let mut folders: Vec<(u64, PathBuf)> = folder_totals.into_iter().map(|(p, b)| (b, p)).collect();
     folders.sort_unstable_by(|a, b| b.0.cmp(&a.0));
     folders.truncate(100);
     Ok(DiskReport {
@@ -352,9 +354,11 @@ pub fn copy_atomic(
     bytes: &std::sync::atomic::AtomicU64,
 ) -> Result<()> {
     safe_local(src)?;
-    let parent = dst.parent().ok_or_else(|| anyhow::anyhow!("invalid target folder"))?;
-    fs::create_dir_all(parent)?;
-    safe_local(parent)?;
+    let parent = dst
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("invalid target folder"))?;
+    ensure!(!dst.try_exists()?, "target exists");
+    ensure_local_directory(parent)?;
     let mut input = File::open(src)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     let mut buf = [0u8; 65536];
@@ -368,11 +372,50 @@ pub fn copy_atomic(
         bytes.fetch_add(n as u64, Ordering::Relaxed);
     }
     tmp.as_file().sync_all()?;
-    if dst.exists() {
-        tmp.persist(dst)?;
-    } else {
-        tmp.persist_noclobber(dst)?;
+    ensure!(!stop.load(Ordering::Relaxed), "cancelled");
+    safe_local(parent)?;
+    tmp.persist_noclobber(dst)?;
+    Ok(())
+}
+/// Validate each existing ancestor before creating the next directory.
+pub fn ensure_local_directory(dir: &Path) -> Result<()> {
+    ensure!(
+        dir.is_absolute()
+            && !dir
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir)),
+        "invalid parent"
+    );
+    for p in dir.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        if !p.try_exists()? {
+            fs::create_dir(p)?;
+        }
+        safe_local(p)?;
+        ensure!(p.is_dir(), "not a directory");
     }
+    Ok(())
+}
+/// A download is committed only after the transfer finishes and its length is verified.
+pub fn download_new(
+    dst: &Path,
+    expected: u64,
+    stop: &AtomicBool,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
+    let parent = dst
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("missing directory"))?;
+    ensure_local_directory(parent)?;
+    ensure!(!dst.try_exists()?, "target exists");
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    write(tmp.as_file_mut())?;
+    tmp.as_file().sync_all()?;
+    ensure!(
+        !stop.load(Ordering::Relaxed) && tmp.as_file().metadata()?.len() == expected,
+        "cancelled / incomplete"
+    );
+    safe_local(parent)?;
+    tmp.persist_noclobber(dst)?;
     Ok(())
 }
 fn run(bin: &Path, args: &[&str], root: &Path, stop: &AtomicBool) -> Result<String> {
@@ -483,8 +526,8 @@ pub fn project(dir: &Path, stop: &AtomicBool) -> Result<String> {
             }
         }
         if svn {
-            let bin = find_on_path("svn.exe")
-                .unwrap_or_else(|| root.join("TortoiseSVN/bin/svn.exe"));
+            let bin =
+                find_on_path("svn.exe").unwrap_or_else(|| root.join("TortoiseSVN/bin/svn.exe"));
             if bin.is_file() {
                 lines.push(run(&bin, &["status", "--non-interactive"], dir, stop)?);
             }
@@ -571,6 +614,27 @@ pub fn search(dir: &Path, query: &str, stop: &AtomicBool) -> Result<Vec<PathBuf>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_commit_never_clobbers() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("a");
+        let b = root.path().join("b");
+        fs::write(&a, b"source").unwrap();
+        fs::write(&b, b"independent").unwrap();
+        let stop = AtomicBool::new(false);
+        assert!(copy_atomic(&a, &b, &stop, &std::sync::atomic::AtomicU64::new(0)).is_err());
+        assert_eq!(fs::read(&b).unwrap(), b"independent");
+        let c = root.path().join("sub/c");
+        assert!(
+            download_new(&c, 3, &stop, |f| {
+                f.write_all(b"new")?;
+                fs::write(&c, b"late")?;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(&c).unwrap(), b"late");
+    }
     #[test]
     fn files() {
         let t = tempfile::tempdir().unwrap();

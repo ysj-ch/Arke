@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{Foundation::*, System::Threading::*, UI::WindowsAndMessaging::*};
-pub const VERSION: &str = "0.13.2-ysj.5";
+pub const VERSION: &str = "0.13.2-ysj.6";
 pub const CIDR: &str = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7";
 const REG: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Arke-YSJ";
 const TRAILER: &[u8] = b"ARKEN5!\n";
@@ -246,7 +246,10 @@ impl Tx {
         if fs::hard_link(target, &p).is_err() {
             atomic(&p, fallback)?;
         }
-        ensure!(fs::metadata(&p)?.len() == fallback.len() as u64, "installed file mismatch");
+        ensure!(
+            fs::metadata(&p)?.len() == fallback.len() as u64,
+            "installed file mismatch"
+        );
         Ok(())
     }
     fn finish(&mut self) -> Result<()> {
@@ -394,8 +397,7 @@ fn instance(pid: u32, path: &Path) -> bool {
         CloseHandle(h);
     }
     ok != 0
-        && String::from_utf16_lossy(&b[..n as usize])
-            .eq_ignore_ascii_case(&path.to_string_lossy())
+        && String::from_utf16_lossy(&b[..n as usize]).eq_ignore_ascii_case(&path.to_string_lossy())
 }
 fn ready(path: &Path) -> bool {
     unsafe extern "system" fn check(h: HWND, arg: isize) -> i32 {
@@ -414,10 +416,13 @@ fn ready(path: &Path) -> bool {
             GetWindowThreadProcessId(h, &mut pid);
         }
         // SAFETY: `SendMessageTimeoutW` probes window responsiveness without dereferencing pointers.
-        let responsive = unsafe {
-            SendMessageTimeoutW(h, 0, 0, 0, SMTO_ABORTIFHUNG, 250, std::ptr::null_mut())
-        };
-        if instance(pid, path) && responsive != 0 {
+        if !instance(pid, path) {
+            return 1;
+        }
+        // SAFETY: WM_NULL has no pointer payload and the target is an Arke window.
+        let responsive =
+            unsafe { SendMessageTimeoutW(h, 0, 0, 0, SMTO_ABORTIFHUNG, 250, std::ptr::null_mut()) };
+        if responsive != 0 {
             *found = true;
             return 0;
         }

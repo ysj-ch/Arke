@@ -1193,6 +1193,42 @@ pub(super) static ROWS: &[Row] = &[
     .sub()
     .words(&["history", "command", "terminal", "folder", "privacy"])
     .holds(on_off!(record_folder_commands)),
+    Row::new(
+        (P::Search, G::Ranking, 36),
+        "record-terminal-commands",
+        "native.record_terminal_commands",
+        search_page::record_terminal_commands,
+    )
+    .sub()
+    .words(&["history", "command", "terminal", "folder", "privacy"])
+    .holds(on_off!(record_terminal_commands)),
+    Row::new(
+        (P::Search, G::Ranking, 37),
+        "record-shell-commands",
+        "native.record_shell_commands",
+        search_page::record_shell_commands,
+    )
+    .sub()
+    .words(&["history", "command", "terminal", "folder", "privacy"])
+    .holds(on_off!(record_shell_commands)),
+    Row::new(
+        (P::Search, G::Ranking, 38),
+        "project-commands",
+        "native.project_commands",
+        search_page::project_commands,
+    )
+    .sub()
+    .words(&["history", "command", "terminal", "folder", "privacy"])
+    .holds(on_off!(project_commands)),
+    Row::new(
+        (P::Search, G::Ranking, 39),
+        "global-commands",
+        "native.global_commands",
+        search_page::global_commands,
+    )
+    .sub()
+    .words(&["history", "command", "terminal", "folder", "privacy"])
+    .holds(on_off!(global_commands)),
     // Context menu and keyboard shortcuts: the user's own lists.
     Row::new(
         (P::ContextMenu, G::Menu, 5),

@@ -97,18 +97,26 @@ fn extract_selection(screen: &vt100::Screen, a: CellPos, b: CellPos) -> String {
     lines.join("\n")
 }
 
-fn looks_like_password_prompt(screen: &vt100::Screen) -> bool {
-    let (row, _) = screen.cursor_position();
-    let start = row.saturating_sub(1);
-    for r in start..=row {
-        let line = screen.contents_between(r, 0, r, screen.size().1);
-        if arke_native::history::is_password_prompt(&line) {
-            return true;
-        }
-    }
-    false
+fn can_fill(
+    shell: &str,
+    dir: &std::path::Path,
+    expected: &std::path::Path,
+    ready: bool,
+    done: bool,
+) -> bool {
+    shell == "PowerShell"
+        && ready
+        && !done
+        && dir == expected
+        && RemoteUrl::from_path(dir).is_none()
 }
-
+fn session_history_allowed(shell: &str) -> bool {
+    match shell {
+        "SSH" => arke_native::enabled("remote", true),
+        "WSL" => arke_native::enabled("commands", true),
+        _ => false,
+    }
+}
 pub(super) struct Session {
     id: u64,
     name: String,
@@ -117,7 +125,9 @@ pub(super) struct Session {
     tx: flume::Sender<term::Control>,
     parser: Parser,
     at_prompt: bool,
-    cmd_buf: String,
+    paused: bool,
+    unix_dir: Option<String>,
+    recent: Vec<term::Executed>,
     done: bool,
     pending: Option<PathBuf>,
     last: Instant,
@@ -200,11 +210,12 @@ pub(super) struct Console {
     body_bounds: Rc<Cell<Bounds<Pixels>>>,
     plus_x: Rc<Cell<f32>>,
     selecting: bool,
-    paste_pending: Option<String>,
+    paste_pending: Option<(u64, String)>,
     ime_text: String,
     ime_marked: Option<Range<usize>>,
     serials: Vec<String>,
     ssh_hosts: Vec<SshHost>,
+    local_commands: Option<(u64, PathBuf, Vec<String>)>,
     baud: u32,
 }
 
@@ -243,6 +254,7 @@ impl Console {
             ime_marked: None,
             serials: vec![],
             ssh_hosts: vec![],
+            local_commands: None,
             baud: 115200,
         }
     }
@@ -251,18 +263,43 @@ impl Console {
         self.tabs.len()
     }
 
-    pub(super) fn fill_command(&mut self, text: &str, cx: &mut Context<Self>) {
-        if let Some(t) = self.tabs.get_mut(self.active)
-            && !t.done
-            && classify_paste(text) == PasteKind::Direct
-        {
-            if !t.send(text.as_bytes().to_vec()) {
-                self.notice = l("busy");
-            }
-            cx.notify();
+    pub(super) fn clear_transient(&mut self) {
+        self.paste_pending = None;
+        self.ime_text.clear();
+        self.ime_marked = None;
+        self.close_confirm = None;
+        self.menu = "";
+        self.local_commands = None;
+        for t in &mut self.tabs {
+            t.pending = None;
+            t._follow = None;
         }
     }
-
+    pub(super) fn fill_command(
+        &mut self,
+        dir: &std::path::Path,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !arke_native::enabled("commands", true)
+            || classify_paste(text) != PasteKind::Direct
+            || self.paste_pending.is_some()
+            || !self.ime_text.is_empty()
+        {
+            return false;
+        }
+        if let Some(t) = self.tabs.get_mut(self.active)
+            && can_fill(&t.shell, &t.dir, dir, t.at_prompt, t.done)
+        {
+            t.pending = None;
+            t._follow = None;
+            if t.send(text.as_bytes().to_vec()) {
+                cx.notify();
+                return true;
+            }
+        }
+        false
+    }
     fn request_close_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
         let Some(t) = self.tabs.get(idx) else {
             return;
@@ -278,7 +315,11 @@ impl Console {
 
     fn close_tab_now(&mut self, idx: usize, cx: &mut Context<Self>) {
         self.close_confirm = None;
+        self.clear_transient();
         if idx < self.tabs.len() {
+            if idx < self.active {
+                self.active -= 1;
+            }
             self.tabs.remove(idx);
             if self.active >= self.tabs.len() {
                 self.active = self.tabs.len().saturating_sub(1);
@@ -316,12 +357,67 @@ impl Console {
         let mut follow_to = None;
         {
             let t = &mut self.tabs[idx];
+            if t.parser.callbacks().capture {
+                let store = crate::settings::SettingsStore::global(cx);
+                let settings = &store.read(cx).settings;
+                let enabled = if t.shell == "PowerShell" {
+                    settings.record_terminal_commands
+                } else {
+                    settings.record_shell_commands
+                };
+                t.parser.callbacks_mut().suppress = t.paused || !enabled;
+            }
             for b in chunks {
                 if let Some(path) = t.process_bytes(&b) {
                     follow_to = Some(path);
                 }
             }
+            let events = std::mem::take(&mut t.parser.callbacks_mut().completed);
+            if matches!(t.shell.as_str(), "SSH" | "WSL") && t.parser.callbacks().capture {
+                let enabled = crate::settings::SettingsStore::global(cx)
+                    .read(cx)
+                    .settings
+                    .record_shell_commands
+                    && session_history_allowed(&t.shell);
+                if let Some(dir) = t.parser.callbacks_mut().unix_dir.take() {
+                    t.unix_dir = Some(dir);
+                    t.at_prompt = true;
+                }
+                if enabled && !t.paused {
+                    for e in events.into_iter().filter(|e| e.dir.starts_with('/')) {
+                        t.recent
+                            .retain(|old| old.dir != e.dir || old.text != e.text);
+                        t.recent.insert(0, e);
+                    }
+                    t.recent.truncate(64);
+                } else if !enabled {
+                    t.recent.clear();
+                }
+            } else if !events.is_empty()
+                && !t.paused
+                && t.shell == "PowerShell"
+                && crate::settings::SettingsStore::global(cx)
+                    .read(cx)
+                    .settings
+                    .record_terminal_commands
+            {
+                cx.background_executor()
+                    .spawn(async move {
+                        for event in events {
+                            if valid_hint(&event.dir) {
+                                let _ = arke_native::history::record(
+                                    std::path::Path::new(&event.dir),
+                                    &event.text,
+                                    Some((event.success, event.millis)),
+                                );
+                            }
+                        }
+                    })
+                    .detach();
+            }
             if disconnected {
+                t.recent.clear();
+                t.unix_dir = None;
                 t.done = true;
             }
             if is_active {
@@ -440,6 +536,7 @@ impl Console {
 
     pub(super) fn open_current(&mut self, cx: &mut Context<Self>) {
         if let Some(idx) = self.tabs.iter().position(|t| t.matches(&self.dir)) {
+            self.clear_transient();
             self.active = idx;
             self.menu = "";
             return;
@@ -466,6 +563,7 @@ impl Console {
         }
         let shell = old.shell.clone();
         let dir = old.dir.clone();
+        self.clear_transient();
         self.tabs.remove(self.active);
         self.active = self.active.saturating_sub(1);
         let prev = self.dir.clone();
@@ -500,6 +598,11 @@ impl Console {
             self.notice = l("disabled");
             return;
         }
+        let capture = kind == "PowerShell"
+            && crate::settings::SettingsStore::global(cx)
+                .read(cx)
+                .settings
+                .record_terminal_commands;
         let token = if kind == "PowerShell" {
             term::prompt_token()
         } else {
@@ -526,6 +629,7 @@ impl Console {
             2200,
             term::Prompt {
                 token: token.clone(),
+                capture,
                 ..Default::default()
             },
         );
@@ -545,7 +649,7 @@ impl Console {
                         .err()
                         .map(|e| e.to_string())
                 } else {
-                    term::local(&shell, &path, &token, input, out.clone())
+                    term::local(&shell, &path, &token, capture, input, out.clone())
                         .err()
                         .map(|e| e.to_string())
                 };
@@ -580,9 +684,7 @@ impl Console {
                             }
                         }
                         if weak
-                            .update(cx, |this, cx| {
-                                this.on_session_output(id, batch, false, cx)
-                            })
+                            .update(cx, |this, cx| this.on_session_output(id, batch, false, cx))
                             .is_err()
                         {
                             break;
@@ -606,7 +708,9 @@ impl Console {
             tx,
             parser,
             at_prompt: false,
-            cmd_buf: String::new(),
+            paused: false,
+            unix_dir: None,
+            recent: vec![],
             done: false,
             pending: None,
             last: Instant::now(),
@@ -614,6 +718,7 @@ impl Console {
             _reader: reader,
             _follow: None,
         });
+        self.clear_transient();
         self.active = self.tabs.len() - 1;
         cx.notify();
     }
@@ -622,7 +727,39 @@ impl Console {
         self.close_confirm = None;
         self.menu = if self.menu == id { "" } else { id };
         self.notice.clear();
-        if self.menu == "serial" {
+        self.local_commands = None;
+        if self.menu == "commands"
+            && let Some(t) = self
+                .tabs
+                .get(self.active)
+                .filter(|t| t.shell == "PowerShell")
+        {
+            let (id, dir) = (t.id, t.dir.clone());
+            let path = dir.clone();
+            cx.spawn(async move |me, cx| {
+                let rows = cx
+                    .background_executor()
+                    .spawn(async move {
+                        arke_native::history::suggest(&path, "", false, false)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|r| r.text)
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
+                let _ = me.update(cx, |s, cx| {
+                    if s.menu == "commands"
+                        && s.tabs
+                            .get(s.active)
+                            .is_some_and(|t| t.id == id && t.dir == dir)
+                    {
+                        s.local_commands = Some((id, dir, rows));
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        } else if self.menu == "serial" {
             cx.spawn(async move |me, cx| {
                 let ports = cx
                     .background_executor()
@@ -706,6 +843,17 @@ impl Console {
         let k = &event.keystroke;
         let m = k.modifiers;
         cx.stop_propagation();
+        if k.key == "h"
+            && m.control
+            && m.shift
+            && self
+                .tabs
+                .get(self.active)
+                .is_some_and(|t| matches!(t.shell.as_str(), "PowerShell" | "SSH" | "WSL"))
+        {
+            self.options("commands", cx);
+            return;
+        }
         if k.key == "f12" && m.alt {
             self.host("hide", cx);
             return;
@@ -746,63 +894,18 @@ impl Console {
         if !self.ime_text.is_empty() {
             return;
         }
-        let record_on = crate::settings::SettingsStore::global(cx)
-            .read(cx)
-            .settings
-            .record_folder_commands
-            || arke_core::network_policy::active().is_some_and(|p| p.command_history);
-        let mut to_record: Option<(PathBuf, String)> = None;
         if let Some(t) = self.tabs.get_mut(self.active)
             && let Some(text) = encode(k, t.parser.screen().application_cursor())
         {
-            let local_shell = matches!(t.shell.as_str(), "PowerShell" | "CMD" | "WSL");
-            let was_prompt = t.at_prompt;
-            let alt = t.parser.screen().alternate_screen();
-            let sensitive = looks_like_password_prompt(t.parser.screen());
-            if record_on && local_shell && !alt && !sensitive {
-                match k.key.as_str() {
-                    "enter" => {
-                        let line = std::mem::take(&mut t.cmd_buf);
-                        let trimmed = line.trim();
-                        let prompt_ok = t.shell != "PowerShell" || was_prompt || !trimmed.is_empty();
-                        if prompt_ok
-                            && !trimmed.is_empty()
-                            && !arke_native::history::secret(trimmed)
-                        {
-                            to_record = Some((t.dir.clone(), trimmed.to_owned()));
-                        }
-                    }
-                    "backspace" => {
-                        t.cmd_buf.pop();
-                    }
-                    "escape" => t.cmd_buf.clear(),
-                    "c" | "u" if m.control => t.cmd_buf.clear(),
-                    _ if !m.control && !m.alt && !text.chars().any(char::is_control) => {
-                        if t.cmd_buf.len() + text.len() <= 512 {
-                            t.cmd_buf.push_str(&text);
-                        }
-                    }
-                    _ => {}
-                }
-            } else {
-                t.cmd_buf.clear();
-            }
             t.selection = None;
             t.pending = None;
+            t._follow = None;
             if !t.send(text.into_bytes()) {
                 self.notice = l("busy")
             }
-            cx.notify();
-        }
-        if let Some((dir, cmd)) = to_record {
-            cx.background_executor()
-                .spawn(async move {
-                    let _ = arke_native::history::change(&dir, &cmd, "add_setting");
-                })
-                .detach();
+            cx.notify()
         }
     }
-
     fn copy(&self, cx: &mut App) {
         if let Some(t) = self.tabs.get(self.active) {
             let text = if let Some((a, b)) = t.selection {
@@ -832,7 +935,11 @@ impl Console {
                 }
                 PasteKind::ConfirmMultiline => {
                     self.notice.clear();
-                    self.paste_pending = Some(text);
+                    self.paste_pending = self
+                        .tabs
+                        .get(self.active)
+                        .filter(|t| !t.done)
+                        .map(|t| (t.id, text));
                 }
                 PasteKind::Reject => {
                     self.notice = l("unsafe");
@@ -843,8 +950,10 @@ impl Console {
     }
 
     fn confirm_paste(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = self.paste_pending.take()
+        if let Some((id, text)) = self.paste_pending.take()
             && let Some(t) = self.tabs.get_mut(self.active)
+            && t.id == id
+            && !t.done
         {
             let payload = if t.parser.screen().bracketed_paste() {
                 format!("\x1b[200~{text}\x1b[201~").into_bytes()
@@ -925,13 +1034,8 @@ impl EntityInputHandler for Console {
         if !new_text.is_empty()
             && let Some(t) = self.tabs.get_mut(self.active)
         {
-            if matches!(t.shell.as_str(), "PowerShell" | "CMD" | "WSL")
-                && !t.parser.screen().alternate_screen()
-                && !looks_like_password_prompt(t.parser.screen())
-                && !new_text.chars().any(char::is_control)
-                && t.cmd_buf.len() + new_text.len() <= 512
-            {
-                t.cmd_buf.push_str(new_text);
+            if classify_paste(new_text) != PasteKind::Direct {
+                return;
             }
             t.selection = None;
             t.pending = None;
@@ -1028,10 +1132,8 @@ fn encode(k: &gpui::Keystroke, app: bool) -> Option<String> {
                 "home" => "H",
                 _ => "F",
             };
-            let mod_code = 1
-                + u8::from(m.shift)
-                + (u8::from(m.alt) * 2)
-                + (u8::from(m.control) * 4);
+            let mod_code =
+                1 + u8::from(m.shift) + (u8::from(m.alt) * 2) + (u8::from(m.control) * 4);
             if mod_code > 1 {
                 return Some(format!("\x1b[1;{mod_code}{b}"));
             }
@@ -1183,6 +1285,174 @@ fn rows(
 }
 
 impl Console {
+    fn activate_hook(&mut self, id: u64, kind: &str, w: &mut Window, cx: &mut Context<Self>) {
+        self.menu = "";
+        if !crate::settings::SettingsStore::global(cx)
+            .read(cx)
+            .settings
+            .record_shell_commands
+            || self.paste_pending.is_some()
+            || !self.ime_text.is_empty()
+        {
+            return;
+        }
+        let Some(t) = self
+            .tabs
+            .get_mut(self.active)
+            .filter(|t| t.id == id && !t.done)
+        else {
+            return;
+        };
+        if !session_history_allowed(&t.shell) || t.parser.callbacks().capture {
+            return;
+        }
+        let token = term::prompt_token();
+        if let Some(hook) = term::shell_hook(kind, &token)
+            && t.send(hook.into_bytes())
+        {
+            let cb = t.parser.callbacks_mut();
+            cb.token = token;
+            cb.capture = true;
+            self.notice = l("cmd_scoped_confirm");
+            self.focus.focus(w, cx);
+        }
+        cx.notify()
+    }
+
+    fn history_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut rows = vec![];
+        let Some(t) = self.tabs.get(self.active) else {
+            return rows;
+        };
+        let id = t.id;
+        let store = crate::settings::SettingsStore::global(cx);
+        let settings = &store.read(cx).settings;
+        let local = t.shell == "PowerShell";
+        let enabled = if local {
+            settings.record_terminal_commands
+        } else {
+            settings.record_shell_commands
+        };
+        let note = |key: &str| {
+            theme::type_caption(
+                div()
+                    .px(px(6.))
+                    .text_color(theme::text_muted())
+                    .child(l(key)),
+            )
+            .into_any_element()
+        };
+        if local {
+            if self.dir == t.dir && RemoteUrl::from_path(&self.dir).is_none() {
+                rows.push(button(
+                    "cmd-manage",
+                    l("cmd_manage"),
+                    false,
+                    cx.listener(|s, _, _, cx| s.host("commands", cx)),
+                ));
+            }
+            if !enabled || !t.parser.callbacks().capture {
+                rows.push(note("cmd_local_note"));
+            }
+        } else {
+            if !session_history_allowed(&t.shell) {
+                return rows;
+            }
+            if !enabled {
+                return vec![note("cmd_scoped_note")];
+            }
+            if !t.parser.callbacks().capture {
+                rows.push(note("cmd_scoped_confirm"));
+                for kind in ["Bash", "Zsh"] {
+                    rows.push(button(
+                        kind,
+                        kind,
+                        false,
+                        cx.listener(move |s, _, w, cx| s.activate_hook(id, kind, w, cx)),
+                    ));
+                }
+                return rows;
+            }
+        }
+        if enabled && t.parser.callbacks().capture {
+            rows.push(button(
+                "cmd-toggle",
+                l(if t.paused { "cmd_resume" } else { "cmd_pause" }),
+                false,
+                cx.listener(move |s, _, _, cx| {
+                    if let Some(t) = s.tabs.get_mut(s.active).filter(|t| t.id == id) {
+                        if !t.paused || t.at_prompt {
+                            t.paused = !t.paused;
+                        } else {
+                            s.notice = l("cmd_busy");
+                        }
+                    }
+                    s.menu = "";
+                    cx.notify()
+                }),
+            ));
+        }
+        let data = if local {
+            self.local_commands
+                .as_ref()
+                .filter(|(tab, path, _)| *tab == id && *path == t.dir)
+                .map(|v| v.2.clone())
+                .unwrap_or_default()
+        } else {
+            t.recent
+                .iter()
+                .filter(|e| Some(&e.dir) == t.unix_dir.as_ref())
+                .take(8)
+                .map(|e| e.text.clone())
+                .collect()
+        };
+        if data.is_empty() {
+            rows.push(note("cmd_empty"));
+        }
+        for (i, cmd) in data.into_iter().enumerate() {
+            let dir = t.dir.clone();
+            let unix = t.unix_dir.clone();
+            rows.push(button(
+                ("session-cmd", i),
+                cmd.clone(),
+                false,
+                cx.listener(move |s, _, w, cx| {
+                    s.menu = "";
+                    let mut ok = false;
+                    if s.tabs.get(s.active).is_some_and(|t| t.id == id) {
+                        if local {
+                            ok = s.fill_command(&dir, &cmd, cx);
+                        } else if crate::settings::SettingsStore::global(cx)
+                            .read(cx)
+                            .settings
+                            .record_shell_commands
+                            && s.paste_pending.is_none()
+                            && s.ime_text.is_empty()
+                            && classify_paste(&cmd) == PasteKind::Direct
+                            && let Some(t) = s.tabs.get_mut(s.active)
+                            && session_history_allowed(&t.shell)
+                            && t.at_prompt
+                            && unix.is_some()
+                            && t.unix_dir == unix
+                            && t.recent
+                                .iter()
+                                .any(|r| Some(&r.dir) == unix.as_ref() && r.text == cmd)
+                        {
+                            ok = t.send(cmd.as_bytes().to_vec());
+                        }
+                    }
+                    if ok {
+                        s.focus.focus(w, cx)
+                    } else {
+                        s.notice = l("cmd_busy")
+                    }
+                    cx.notify();
+                }),
+            ));
+        }
+        rows
+    }
+
     fn menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.menu.is_empty() {
             return None;
@@ -1194,15 +1464,21 @@ impl Console {
             };
         }
         match self.menu {
+            "commands" => items = self.history_items(cx),
             "new" => {
                 let mut sections: Vec<Vec<AnyElement>> = Vec::new();
                 if arke_native::enabled("commands", true) {
                     let mut local = Vec::new();
                     for kind in ["PowerShell", "CMD", "WSL"] {
-                        local.push(button(kind, kind, false, cx.listener(move |s, _, w, cx| {
-                            s.start(kind, cx);
-                            s.focus.focus(w, cx);
-                        })));
+                        local.push(button(
+                            kind,
+                            kind,
+                            false,
+                            cx.listener(move |s, _, w, cx| {
+                                s.start(kind, cx);
+                                s.focus.focus(w, cx);
+                            }),
+                        ));
                     }
                     sections.push(local);
                 }
@@ -1212,17 +1488,27 @@ impl Console {
                         RemoteUrl::from_path(&self.dir).filter(|u| u.scheme == Scheme::Sftp)
                     {
                         let label = format!("SSH · {}", url.origin().trim_start_matches("sftp://"));
-                        ssh.push(button("ssh", label, false, cx.listener(|s, _, w, cx| {
-                            s.start("SSH", cx);
-                            s.focus.focus(w, cx);
-                        })));
+                        ssh.push(button(
+                            "ssh",
+                            label,
+                            false,
+                            cx.listener(|s, _, w, cx| {
+                                s.start("SSH", cx);
+                                s.focus.focus(w, cx);
+                            }),
+                        ));
                     }
                     for (i, host) in self.ssh_hosts.iter().enumerate() {
                         if let Some(url) = host.sftp_url() {
                             let label = format!("SSH · {}", host.alias);
-                            ssh.push(button(("ssh-host", i), label, false, cx.listener(move |s, _, _, cx| {
-                                s.open_ssh_host(url.clone(), cx);
-                            })));
+                            ssh.push(button(
+                                ("ssh-host", i),
+                                label,
+                                false,
+                                cx.listener(move |s, _, _, cx| {
+                                    s.open_ssh_host(url.clone(), cx);
+                                }),
+                            ));
                         }
                     }
                     if !ssh.is_empty() {
@@ -1230,9 +1516,14 @@ impl Console {
                     }
                 }
                 if arke_native::enabled("serial", false) {
-                    sections.push(vec![button("serial", l("serial"), false, cx.listener(|s, _, _, cx| {
-                        s.options("serial", cx);
-                    }))]);
+                    sections.push(vec![button(
+                        "serial",
+                        l("serial"),
+                        false,
+                        cx.listener(|s, _, _, cx| {
+                            s.options("serial", cx);
+                        }),
+                    )]);
                 }
                 for (si, group) in sections.into_iter().enumerate() {
                     if si > 0 {
@@ -1318,17 +1609,9 @@ impl Console {
                                 .flex_col()
                                 .gap(px(4.))
                                 .child(theme::type_caption(
-                                    div()
-                                        .text_color(theme::text_muted())
-                                        .child(l("baud_rate")),
+                                    div().text_color(theme::text_muted()).child(l("baud_rate")),
                                 ))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap(px(4.))
-                                        .children(baud_chips),
-                                ),
+                                .child(div().flex().flex_wrap().gap(px(4.)).children(baud_chips)),
                         )
                         .child(div().h(px(1.)).w_full().bg(theme::line()))
                         .child(
@@ -1439,8 +1722,14 @@ impl Console {
                 }
                 item!("copy", l("copy"), |s, _, _, cx| s.copy(cx));
                 item!("paste", l("paste"), |s, _, _, cx| s.paste(cx));
-                item!("history", l("history"), |s, _, _, cx| s
-                    .host("commands", cx));
+                if self
+                    .tabs
+                    .get(self.active)
+                    .is_some_and(|t| matches!(t.shell.as_str(), "PowerShell" | "WSL" | "SSH"))
+                {
+                    item!("history", l("history"), |s, _, _, cx| s
+                        .options("commands", cx));
+                }
             }
         }
         Some(
@@ -1472,6 +1761,16 @@ impl Console {
 
 impl Render for Console {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.tabs.iter().any(|t| !t.recent.is_empty())
+            && !crate::settings::SettingsStore::global(cx)
+                .read(cx)
+                .settings
+                .record_shell_commands
+        {
+            for t in &mut self.tabs {
+                t.recent.clear();
+            }
+        }
         let mut bar = div()
             .flex()
             .items_center()
@@ -1531,6 +1830,7 @@ impl Render for Console {
                             })
                             .child(title)
                             .on_click(cx.listener(move |s, _, w, cx| {
+                                s.clear_transient();
                                 s.active = i;
                                 s.notice.clear();
                                 s.menu = "";
@@ -1584,6 +1884,18 @@ impl Render for Console {
                 )),
         );
         bar = bar.child(tabs);
+        if self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| !t.done && matches!(t.shell.as_str(), "PowerShell" | "SSH" | "WSL"))
+        {
+            bar = bar.child(icon(
+                "term-history",
+                Icon::History,
+                l("cmd_session"),
+                cx.listener(|s, _, _, cx| s.options("commands", cx)),
+            ));
+        }
         if self.tabs.get(self.active).is_some_and(|t| t.done) {
             bar = bar.child(button(
                 "reconnect",
@@ -1617,7 +1929,7 @@ impl Render for Console {
                 cx.listener(|s, _, _, cx| s.host("hide", cx)),
             ));
         let menu = self.menu(cx);
-        let align_right = matches!(self.menu, "more" | "tasks");
+        let align_right = matches!(self.menu, "more" | "tasks" | "commands");
         let close_confirm_bar = self.close_confirm.and_then(|idx| {
             let name = self.tabs.get(idx)?.name.clone();
             Some(
@@ -1669,48 +1981,56 @@ impl Render for Console {
                     .into_any_element()
             })
         });
-        let paste_bar = self.paste_pending.as_ref().map(|text| {
-            let line_count = text.lines().count().max(1);
-            let first = text
-                .lines()
-                .next()
-                .unwrap_or("")
-                .chars()
-                .take(48)
-                .collect::<String>();
-            div()
-                .flex()
-                .items_center()
-                .gap(theme::s_8())
-                .px(theme::s_8())
-                .py(theme::s_4())
-                .bg(theme::wash())
-                .border_b_1()
-                .border_color(theme::line())
-                .child(theme::type_caption(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(format!("{line_count} {} · {first}", l("paste_lines"))),
-                ))
-                .child(button(
-                    "paste-confirm",
-                    l("paste"),
-                    true,
-                    cx.listener(|s, _, w, cx| s.confirm_paste(w, cx)),
-                ))
-                .child(button(
-                    "paste-cancel",
-                    l("cancel"),
-                    false,
-                    cx.listener(|s, _, w, cx| {
-                        s.paste_pending = None;
-                        s.focus.focus(w, cx);
-                        cx.notify();
-                    }),
-                ))
-        });
+        let paste_bar = self
+            .paste_pending
+            .as_ref()
+            .filter(|(id, _)| {
+                self.tabs
+                    .get(self.active)
+                    .is_some_and(|t| t.id == *id && !t.done)
+            })
+            .map(|(_, text)| {
+                let line_count = text.lines().count().max(1);
+                let first = text
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(48)
+                    .collect::<String>();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme::s_8())
+                    .px(theme::s_8())
+                    .py(theme::s_4())
+                    .bg(theme::wash())
+                    .border_b_1()
+                    .border_color(theme::line())
+                    .child(theme::type_caption(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("{line_count} {} · {first}", l("paste_lines"))),
+                    ))
+                    .child(button(
+                        "paste-confirm",
+                        l("paste"),
+                        true,
+                        cx.listener(|s, _, w, cx| s.confirm_paste(w, cx)),
+                    ))
+                    .child(button(
+                        "paste-cancel",
+                        l("cancel"),
+                        false,
+                        cx.listener(|s, _, w, cx| {
+                            s.paste_pending = None;
+                            s.focus.focus(w, cx);
+                            cx.notify();
+                        }),
+                    ))
+            });
 
         let fs = theme::scaled_px(self.layout.font as f32);
         let line = fs * 1.4;
@@ -1722,7 +2042,9 @@ impl Render for Console {
             underline: None,
             strikethrough: None,
         };
-        let shaped = w.text_system().shape_line("MMMMMMMMMM".into(), fs, &[sample], None);
+        let shaped = w
+            .text_system()
+            .shape_line("MMMMMMMMMM".into(), fs, &[sample], None);
         let cell_w = (f32::from(shaped.width) / 10.).max(f32::from(fs) * 0.52);
         let line_h = f32::from(line);
         self.cell_metrics.set((cell_w, line_h));
@@ -1881,6 +2203,23 @@ impl Render for Console {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_history_checks_the_active_target() {
+        let local = std::path::Path::new(r"C:\users");
+        assert!(can_fill("PowerShell", local, local, true, false));
+        for shell in ["SSH", "COM1", "CMD", "WSL"] {
+            assert!(!can_fill(shell, local, local, true, false));
+        }
+        assert!(!can_fill(
+            "PowerShell",
+            local,
+            std::path::Path::new(r"C:\other"),
+            true,
+            false
+        ));
+        assert!(!can_fill("PowerShell", local, local, false, false));
+        assert!(!can_fill("PowerShell", local, local, true, true));
+    }
     #[test]
     fn safety() {
         assert_eq!(classify_paste("\x1b[200~"), PasteKind::Reject);

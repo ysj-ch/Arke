@@ -556,7 +556,7 @@ impl Remotes {
         }
     }
 
-    /// Uploads `len` bytes from `reader` to `url`, replacing a file of that name (callers pick
+    /// Uploads `len` bytes from `reader` to `url`, refusing SFTP conflicts (callers pick
     /// free names first). `source` is only for messages.
     pub fn upload_file(
         &self,
@@ -578,37 +578,46 @@ impl Remotes {
                 !sink.cancelled()
             });
         }
-        let path = url.path.clone();
-        let mut file = self.with_sftp(url, |c| {
-            let path = path.clone();
-            async move { c.create(&path).await }
-        })?;
-        let mut buf = vec![0u8; CHUNK];
-        let result = loop {
-            if sink.cancelled() {
-                break Err(RemoteError::Cancelled);
-            }
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break Ok(());
-            }
-            if let Err(e) = self.block_on(timed(
-                CHUNK_TIMEOUT,
-                sftp::write_chunk(&mut file, &buf[..n]),
-            )) {
-                break Err(e);
-            }
-            sink.add_bytes(n as u64);
-        };
-        let closed = self.block_on(timed(CHUNK_TIMEOUT, sftp::finish(file)));
-        if result.is_err() {
-            // Don't leave half a file behind.
-            let _ = self.with_sftp(url, |c| {
-                let path = path.clone();
-                async move { c.remove_file(&path).await }
-            });
+        if sink.cancelled() {
+            return Err(RemoteError::Cancelled);
         }
-        result.and(closed)
+        let conn = self.block_on(timed(OP_TIMEOUT, self.conn(url)))?;
+        let (tmp, mut file) = self.block_on(timed(OP_TIMEOUT, conn.stage_upload(&url.path)))?;
+        let result = (|| -> RemoteResult<()> {
+            let mut buf = vec![0u8; CHUNK];
+            let mut remaining = len;
+            loop {
+                if sink.cancelled() {
+                    return Err(RemoteError::Cancelled);
+                }
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                remaining = remaining.checked_sub(n as u64).ok_or(RemoteError::Lost)?;
+                self.block_on(timed(
+                    CHUNK_TIMEOUT,
+                    sftp::write_chunk(&mut file, &buf[..n]),
+                ))?;
+                sink.add_bytes(n as u64);
+            }
+            if remaining != 0 {
+                return Err(RemoteError::Lost);
+            }
+            Ok(())
+        })();
+        let closed = self.block_on(timed(CHUNK_TIMEOUT, sftp::finish(file)));
+        let outcome = result.and(closed).and_then(|()| {
+            if sink.cancelled() {
+                return Err(RemoteError::Cancelled);
+            }
+            self.block_on(timed(OP_TIMEOUT, conn.publish_upload(&tmp, &url.path, len)))
+        });
+        if outcome.is_err() {
+            // No retry and no cleanup against the final name, even on a lost acknowledgement.
+            let _ = self.block_on(timed(CHUNK_TIMEOUT, conn.remove_file(&tmp)));
+        }
+        outcome
     }
 
     /// A local copy of a remote file in the download cache, fetched only if the server's copy

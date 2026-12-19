@@ -523,3 +523,30 @@ fn path_bar_file_path_opens_file_and_selects_it(cx: &mut TestAppContext) {
         );
     });
 }
+
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "Windows paths")]
+fn command_query_is_inert_and_fills_without_running(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_many(r"C:\p", 1);
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\p");
+    wait_until(cx, &view, "load", loaded(r"C:\p"));
+    cx.dispatch_action(FocusPathBar);
+    cx.simulate_input(">gi");
+    cx.simulate_keystrokes("enter");
+    assert!(shell.ran.lock().is_empty());
+    assert!(editing_path(cx));
+    view.update(cx, |v, _| v.mock_command_suggestion("git status"));
+    cx.simulate_keystrokes("down enter");
+    assert_eq!(view.update(cx, |v, cx| v.path_text(cx)), "git status");
+    assert!(shell.ran.lock().is_empty());
+    assert!(editing_path(cx));
+    cx.simulate_keystrokes("escape");
+    cx.dispatch_action(FocusPathBar);
+    cx.simulate_input(">gi");
+    view.update(cx, |v, _| v.mock_command_suggestion("git log"));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(view.update(cx, |v, cx| v.path_text(cx)), "git log");
+    assert!(shell.ran.lock().is_empty());
+}

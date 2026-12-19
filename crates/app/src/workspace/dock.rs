@@ -1,9 +1,9 @@
 //! The file area and terminal use a single GPUI tree. Only the explicit
 //! detached layout creates a window, retaining the same live session entity.
 use super::{Workspace, sidebar::SidebarAction};
+use crate::splitter::{DragEnd, Splitter};
 use crate::{explorer::Explorer, native_ui::l, theme};
 use arke_core::remote::{RemoteUrl, Scheme};
-use crate::splitter::{DragEnd, Splitter};
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, Entity, Focusable, MouseDownEvent,
     MouseMoveEvent, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, div,
@@ -32,6 +32,16 @@ pub(super) struct Dock {
     origin: Option<gpui::EntityId>,
 }
 impl Workspace {
+    pub(super) fn release_console(&mut self, cx: &mut App) {
+        if let Some(handle) = self.dock.float.take() {
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |console, w, _| {
+                    console.tabs.clear();
+                    w.remove_window()
+                });
+            });
+        }
+    }
     pub(super) fn panel_action(
         &mut self,
         kind: &str,
@@ -108,6 +118,9 @@ impl Workspace {
     }
     fn fold_terminal(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.dock.shown = false;
+        if let Some(c) = &self.dock.console {
+            c.update(cx, |s, _| s.clear_transient());
+        }
         if let Some(handle) = self.dock.float.take() {
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, win, _| win.remove_window());
@@ -212,7 +225,13 @@ impl Workspace {
         }
         cx.notify()
     }
-    pub(super) fn set_dock_size(&mut self, mode: &str, value: i32, save: bool, cx: &mut Context<Self>) {
+    pub(super) fn set_dock_size(
+        &mut self,
+        mode: &str,
+        value: i32,
+        save: bool,
+        cx: &mut Context<Self>,
+    ) {
         if mode == "right" {
             self.dock.right = value.clamp(300, 1900);
         } else {
@@ -231,13 +250,19 @@ impl Workspace {
         }
         cx.notify();
     }
-    fn drag_dock_edge(&mut self, pos: gpui::Point<gpui::Pixels>, w: &Window, cx: &mut Context<Self>) {
+    fn drag_dock_edge(
+        &mut self,
+        pos: gpui::Point<gpui::Pixels>,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.dividers.dock {
             return;
         }
         let (start, from) = self.dividers.dock_from;
         if self.dock.mode == "right" {
-            let available = f32::from((self.last_viewport_width - theme::sidebar_width()).max(px(0.)));
+            let available =
+                f32::from((self.last_viewport_width - theme::sidebar_width()).max(px(0.)));
             let max_w = (available * 0.72).max(300.) as i32;
             let delta = (start - f32::from(pos.x)).round() as i32;
             self.dock.right = (from + delta).clamp(300, max_w.min(1900));
@@ -278,11 +303,34 @@ impl Workspace {
     }
     /// Defers `panel_context` out of `render()` only when the active folder/view/page changed.
     pub(super) fn schedule_panel_context(&self, cx: &mut Context<Self>) {
-        if self.dock.context_pending.get() || (self.dock.console.is_none() && self.dock.view.is_none()) {
+        if self.dock.context_pending.get()
+            || (self.dock.console.is_none() && self.dock.view.is_none())
+        {
             return;
         }
         let view = self.active_view();
         let dir = view.read(cx).current_path().map(std::path::Path::to_owned);
+        if self
+            .dock
+            .sync
+            .as_ref()
+            .is_some_and(|p| !p.read(cx).belongs_to(self, cx))
+        {
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |ws, cx| {
+                    if ws
+                        .dock
+                        .sync
+                        .as_ref()
+                        .is_some_and(|p| !p.read(cx).belongs_to(ws, cx))
+                    {
+                        ws.dock.sync = None;
+                        cx.notify();
+                    }
+                });
+            });
+        }
         let sheet_stale = self.dock.view.is_some()
             && (self.dock.origin != Some(view.entity_id())
                 || self.page_shown()
@@ -334,26 +382,30 @@ impl Workspace {
         };
         px(raw.max(300) as f32).min((available * 0.72).max(px(300.)))
     }
-    /// Opens/shows the terminal if needed and inserts `cmd` without pressing Enter.
-    pub(super) fn send_to_terminal(&mut self, cmd: String, w: &mut Window, cx: &mut Context<Self>) {
-        let view = self.active_view().clone();
-        if self
+    /// Do not send a local command to a different working directory, an interactive child,
+    /// a serial port or a remote login. Fall back to an editable address bar.
+    pub(super) fn send_to_terminal(
+        &mut self,
+        dir: &std::path::Path,
+        cmd: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let v = self.active_view().clone();
+        if v.read(cx).current_path() != Some(dir) {
+            return;
+        }
+        let accepted = self
             .dock
             .console
-            .as_ref()
-            .is_none_or(|c| c.read(cx).tab_count() == 0)
-        {
-            self.panel_action("terminal", &view, w, cx);
-        } else if !self.dock.shown {
+            .clone()
+            .is_some_and(|c| c.update(cx, |c, cx| c.fill_command(dir, &cmd, cx)));
+        if accepted {
             self.place_terminal(&self.dock.mode.clone(), w, cx);
+        } else {
+            v.update(cx, |v, cx| v.fill_command(cmd, w, cx));
         }
-        if let Some(c) = self.dock.console.clone() {
-            c.update(cx, |c, cx| {
-                c.fill_command(&cmd, cx);
-                c.focus.focus(w, cx);
-            });
-        }
-        cx.notify();
+        cx.notify()
     }
     fn toolbox_menu(&self, w: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.dock.toolbox_open || self.page_shown() {
@@ -361,55 +413,94 @@ impl Workspace {
         }
         let policy = arke_core::network_policy::active().filter(|p| p.tools)?;
         let view = self.active_view().clone();
-        let path = view.read(cx).current_path().map(std::path::Path::to_owned)?;
+        let path = view
+            .read(cx)
+            .current_path()
+            .map(std::path::Path::to_owned)?;
         let on_remote = RemoteUrl::from_path(&path).is_some();
         let (items, _) = view.read(cx).panel_selection();
         let has_file = !items.is_empty() && items.iter().any(|p| p.is_file());
         let is_split = self.tabs.get(self.active).is_some_and(super::Tab::is_split);
         let mut rows: Vec<AnyElement> = Vec::new();
-        let mut push_row = |id: &'static str, icon_kind: crate::assets::Icon, label: String, key: &'static str| {
-            let v = view.clone();
-            rows.push(
-                div()
-                    .id(id)
-                    .flex()
-                    .items_center()
-                    .gap(theme::s_8())
-                    .h(px(28.))
-                    .px(theme::s_8())
-                    .rounded(theme::r_row())
-                    .cursor_pointer()
-                    .hover(|d| d.bg(theme::wash()))
-                    .on_click(cx.listener(move |ws, _, w, cx| {
-                        ws.dock.toolbox_open = false;
-                        ws.panel_action(key, &v, w, cx);
-                        cx.notify();
-                    }))
-                    .child(gpui::svg().path(icon_kind.path()).size(px(14.)).text_color(theme::text_muted()))
-                    .child(theme::type_dense(div().flex_1().child(label)))
-                    .into_any_element(),
-            );
-        };
+        let mut push_row =
+            |id: &'static str, icon_kind: crate::assets::Icon, label: String, key: &'static str| {
+                let v = view.clone();
+                rows.push(
+                    div()
+                        .id(id)
+                        .flex()
+                        .items_center()
+                        .gap(theme::s_8())
+                        .h(px(28.))
+                        .px(theme::s_8())
+                        .rounded(theme::r_row())
+                        .cursor_pointer()
+                        .hover(|d| d.bg(theme::wash()))
+                        .on_click(cx.listener(move |ws, _, w, cx| {
+                            ws.dock.toolbox_open = false;
+                            ws.panel_action(key, &v, w, cx);
+                            cx.notify();
+                        }))
+                        .child(
+                            gpui::svg()
+                                .path(icon_kind.path())
+                                .size(px(14.))
+                                .text_color(theme::text_muted()),
+                        )
+                        .child(theme::type_dense(div().flex_1().child(label)))
+                        .into_any_element(),
+                );
+            };
         if !on_remote && has_file && arke_native::enabled("files", false) {
-            push_row("tb-files", crate::assets::Icon::Check, rust_i18n::t!("dock.files").into_owned(), "files");
+            push_row(
+                "tb-files",
+                crate::assets::Icon::Check,
+                rust_i18n::t!("dock.files").into_owned(),
+                "files",
+            );
         }
         if !on_remote && has_file && arke_native::enabled("preview", false) {
-            push_row("tb-preview", crate::assets::Icon::Preview, rust_i18n::t!("dock.preview").into_owned(), "preview");
+            push_row(
+                "tb-preview",
+                crate::assets::Icon::Preview,
+                rust_i18n::t!("dock.preview").into_owned(),
+                "preview",
+            );
         }
         if !on_remote
             && arke_native::enabled("projects", false)
             && arke_native::tools::has_project_marker(&path)
         {
-            push_row("tb-proj", crate::assets::Icon::Workspaces, rust_i18n::t!("dock.projects").into_owned(), "projects");
+            push_row(
+                "tb-proj",
+                crate::assets::Icon::Workspaces,
+                rust_i18n::t!("dock.projects").into_owned(),
+                "projects",
+            );
         }
         if is_split && arke_native::enabled("sync", false) && (!on_remote || policy.remote_panel) {
-            push_row("tb-sync", crate::assets::Icon::Compare, l("dual_sync"), "sync");
+            push_row(
+                "tb-sync",
+                crate::assets::Icon::Compare,
+                l("dual_sync"),
+                "sync",
+            );
         }
         if !on_remote && arke_native::enabled("disk", false) {
-            push_row("tb-disk", crate::assets::Icon::Drive, rust_i18n::t!("dock.disk").into_owned(), "disk");
+            push_row(
+                "tb-disk",
+                crate::assets::Icon::Drive,
+                rust_i18n::t!("dock.disk").into_owned(),
+                "disk",
+            );
         }
         if !on_remote && arke_native::enabled("commands", false) {
-            push_row("tb-cmds", crate::assets::Icon::Terminal, l("commands"), "commands");
+            push_row(
+                "tb-cmds",
+                crate::assets::Icon::Terminal,
+                l("commands"),
+                "commands",
+            );
         }
         if rows.is_empty() {
             return None;
@@ -525,38 +616,38 @@ impl Workspace {
     ) -> AnyElement {
         let toolbox = self.toolbox_menu(w, cx);
         let bottom_bar = self.status_tool_bar(cx);
-        let content = if let Some(sync_panel) = self.dock.sync.clone().filter(|_| !self.page_shown())
-        {
-            let h = px(290.).min((w.viewport_size().height * 0.45).max(px(180.)));
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .h_full()
-                .child(
-                    div()
-                        .flex()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .overflow_hidden()
-                        .child(content),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .h(h)
-                        .w_full()
-                        .min_h_0()
-                        .overflow_hidden()
-                        .child(sync_panel),
-                )
-                .into_any_element()
-        } else {
-            content
-        };
+        let content =
+            if let Some(sync_panel) = self.dock.sync.clone().filter(|_| !self.page_shown()) {
+                let h = px(290.).min((w.viewport_size().height * 0.45).max(px(180.)));
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .h_full()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(content),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .h(h)
+                            .w_full()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(sync_panel),
+                    )
+                    .into_any_element()
+            } else {
+                content
+            };
         let main = if let Some(c) = self
             .dock
             .console
@@ -569,28 +660,18 @@ impl Workspace {
             } else {
                 c.read(cx).layout.bottom
             };
-            let height = px(raw_bottom.max(180) as f32)
-                .min((w.viewport_size().height * 0.75).max(px(180.)));
+            let height =
+                px(raw_bottom.max(180) as f32).min((w.viewport_size().height * 0.75).max(px(180.)));
             let (hit, line, cursor, reset_val) = if side {
                 (
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(px(-4.))
-                        .w(px(8.)),
+                    div().absolute().top_0().bottom_0().left(px(-4.)).w(px(8.)),
                     div().h_full().w(px(2.)).mx_auto(),
                     CursorStyle::ResizeColumn,
                     DEFAULT_RIGHT,
                 )
             } else {
                 (
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .top(px(-4.))
-                        .h(px(8.)),
+                    div().absolute().left_0().right_0().top(px(-4.)).h(px(8.)),
                     div().w_full().h(px(2.)).my_auto(),
                     CursorStyle::ResizeRow,
                     DEFAULT_BOTTOM,
@@ -601,7 +682,10 @@ impl Workspace {
                 .on_start(cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                     this.dividers.dock = true;
                     this.dividers.dock_from = if side {
-                        (f32::from(e.position.x), this.dock.right.max(DEFAULT_RIGHT.min(300)))
+                        (
+                            f32::from(e.position.x),
+                            this.dock.right.max(DEFAULT_RIGHT.min(300)),
+                        )
                     } else {
                         (f32::from(e.position.y), this.dock.bottom.max(180))
                     };

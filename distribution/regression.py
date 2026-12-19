@@ -9,9 +9,11 @@ from build import ROOT, VERSION, output
 
 REPEAT = {
     'app': ['terminal_uses_existing_window_except_for_detached',
+            'command_query_is_inert_and_fills_without_running',
             'render_setup_and_apply_choices_without_installing'],
-    'native': ['live_pty', 'layouts', 'change_modes_and_rollback'],
-    'remote': ['terminal_reuses_authenticated_connection_and_stops_on_disconnect'],
+    'native': ['live_pty', 'live_submitted_commands_only', 'layouts', 'change_modes_and_rollback'],
+    'remote': ['terminal_reuses_authenticated_connection_and_stops_on_disconnect',
+               'cancelled_upload_preserves_old_and_racing_files'],
 }
 
 

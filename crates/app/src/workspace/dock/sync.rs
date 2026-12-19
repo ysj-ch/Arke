@@ -1,8 +1,8 @@
 //! Interactive folder comparison and additive sync panel (Local ↔ Local and Local ↔ SFTP).
 //! Never auto-deletes destination extras; respects network policy and skips reparse points.
 
-use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File};
+use std::collections::BTreeMap;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,6 +20,7 @@ use crate::theme;
 use crate::workspace::Workspace;
 
 const MAX_ITEMS: usize = 50_000;
+const PAGE_ROWS: usize = 500;
 const MTIME_TOLERANCE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug)]
@@ -73,6 +74,22 @@ impl SyncRow {
     fn is_missing(&self) -> bool {
         matches!(self.kind, DiffKind::OnlyLeft | DiffKind::OnlyRight)
     }
+    fn planned(&self) -> Option<(String, String, SyncDir, FileMeta)> {
+        if !self.checked || self.dir == SyncDir::Skip {
+            return None;
+        }
+        let meta = match self.dir {
+            SyncDir::LeftToRight => self.left.clone()?,
+            SyncDir::RightToLeft => self.right.clone()?,
+            SyncDir::Skip => return None,
+        };
+        let target = if self.is_missing() {
+            self.rel.clone()
+        } else {
+            format!("{}.arke-copy", self.rel)
+        };
+        Some((self.rel.clone(), target, self.dir, meta))
+    }
     fn applies_preset(&mut self, preset: SyncPreset) {
         self.dir = match preset {
             SyncPreset::LeftToRight => match self.kind {
@@ -98,7 +115,7 @@ impl SyncRow {
                 DiffKind::LeftNewer | DiffKind::RightNewer | DiffKind::SizeDiff => SyncDir::Skip,
             },
         };
-        self.checked = self.dir != SyncDir::Skip;
+        self.checked = self.is_missing() && self.dir != SyncDir::Skip;
     }
 }
 
@@ -123,19 +140,26 @@ impl Endpoint {
         Ok(Self::Local(path.to_owned()))
     }
 
-    fn scan(&self, hub: &Remotes, stop: &AtomicBool) -> Result<(BTreeMap<String, FileMeta>, bool), String> {
+    fn scan(
+        &self,
+        hub: &Remotes,
+        stop: &AtomicBool,
+    ) -> Result<(BTreeMap<String, FileMeta>, bool), String> {
         let mut map = BTreeMap::new();
         let mut truncated = false;
         match self {
             Self::Local(root) => {
-                let (rows, t) =
-                    arke_native::tools::scan_local(root, MAX_ITEMS, stop).map_err(|e| e.to_string())?;
+                let (rows, t) = arke_native::tools::scan_local(root, MAX_ITEMS, stop)
+                    .map_err(|e| e.to_string())?;
                 truncated = t;
                 for (key, size, modified) in rows {
                     map.insert(key, FileMeta { size, modified });
                 }
             }
             Self::Sftp(root) => {
+                if !arke_native::enabled("remote", true) {
+                    return Err(l("disabled"));
+                }
                 let mut stack = vec![(String::new(), root.clone())];
                 while let Some((prefix, url)) = stack.pop() {
                     if stop.load(Ordering::Relaxed) {
@@ -143,7 +167,13 @@ impl Endpoint {
                     }
                     let entries = hub.list(&url).map_err(|e| e.to_string())?;
                     for entry in entries {
-                        if matches!(entry.name.as_ref(), ".git" | ".svn" | ".env" | ".ssh" | ".aws") {
+                        if matches!(
+                            entry.name.as_ref(),
+                            ".git" | ".svn" | ".env" | ".ssh" | ".aws"
+                        ) {
+                            continue;
+                        }
+                        if !valid_segment(entry.name.as_ref()) {
                             continue;
                         }
                         let rel = if prefix.is_empty() {
@@ -153,6 +183,10 @@ impl Endpoint {
                         };
                         match entry.kind {
                             EntryKind::Dir => {
+                                if stack.len() >= 4096 || rel.split('/').count() > 80 {
+                                    truncated = true;
+                                    break;
+                                }
                                 if stack.len() < 4096 {
                                     stack.push((rel, url.join(&entry.name)));
                                 }
@@ -183,7 +217,10 @@ impl Endpoint {
     }
 }
 
-fn diff_maps(left: &BTreeMap<String, FileMeta>, right: &BTreeMap<String, FileMeta>) -> Vec<SyncRow> {
+fn diff_maps(
+    left: &BTreeMap<String, FileMeta>,
+    right: &BTreeMap<String, FileMeta>,
+) -> Vec<SyncRow> {
     let mut out = Vec::new();
     for (rel, lm) in left {
         match right.get(rel) {
@@ -288,7 +325,12 @@ impl TransferSink for AtomicSink {
     }
 }
 
-fn copy_local_atomic(src: &Path, dst: &Path, stop: &AtomicBool, bytes: &AtomicU64) -> Result<(), String> {
+fn copy_local_atomic(
+    src: &Path,
+    dst: &Path,
+    stop: &AtomicBool,
+    bytes: &AtomicU64,
+) -> Result<(), String> {
     arke_native::tools::copy_atomic(src, dst, stop, bytes).map_err(|e| e.to_string())
 }
 
@@ -296,68 +338,122 @@ fn sftp_join(root: &RemoteUrl, rel: &str) -> RemoteUrl {
     rel.split('/').fold(root.clone(), |acc, seg| acc.join(seg))
 }
 
-fn ensure_sftp_parents(
-    hub: &Remotes,
-    root: &RemoteUrl,
-    rel: &str,
-    created: &mut HashSet<String>,
-) -> Result<(), String> {
-    let parts: Vec<&str> = rel.split('/').collect();
-    if parts.len() <= 1 {
-        return Ok(());
+fn valid_segment(s: &str) -> bool {
+    if s.is_empty()
+        || s.ends_with(['.', ' '])
+        || s.chars()
+            .any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c))
+    {
+        return false;
     }
-    let mut cur = String::new();
-    let mut url = root.clone();
-    for seg in &parts[..parts.len() - 1] {
-        cur = if cur.is_empty() {
-            (*seg).to_owned()
-        } else {
-            format!("{cur}/{seg}")
-        };
-        url = url.join(seg);
-        if created.insert(cur.clone()) {
-            let _ = hub.mkdir(&url);
+    let base = s.split('.').next().unwrap_or("").to_uppercase();
+    !matches!(
+        base.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) && !((base.starts_with("COM") || base.starts_with("LPT"))
+        && base.len() == 4
+        && base.as_bytes()[3].is_ascii_digit())
+}
+fn check_parents(hub: &Remotes, root: &RemoteUrl, rel: &str, create: bool) -> Result<(), String> {
+    let mut current = root.clone();
+    let mut parts = rel.split('/').peekable();
+    while let Some(p) = parts.next() {
+        if parts.peek().is_none() {
+            break;
+        }
+        current = current.join(p);
+        let item = match hub.stat(&current) {
+            Err(arke_remote::RemoteError::NotFound) if create => {
+                hub.mkdir(&current).map_err(|e| e.to_string())?;
+                hub.stat(&current)
+            }
+            other => other,
+        }
+        .map_err(|e| e.to_string())?;
+        if !matches!(item.kind, EntryKind::Dir) {
+            return Err(l("sync_invalid_dest"));
         }
     }
     Ok(())
 }
-
 fn transfer_one(
     hub: &Remotes,
     from: &Endpoint,
     to: &Endpoint,
     rel: &str,
+    target: &str,
+    expected: &FileMeta,
     sink: &AtomicSink,
 ) -> Result<(), String> {
     if sink.cancelled() {
         return Err(l("sync_cancelled"));
     }
+    if ![rel, target]
+        .iter()
+        .all(|s| s.split('/').all(valid_segment))
+    {
+        return Err(l("sync_invalid_dest"));
+    }
+    let (len, modified) = match from {
+        Endpoint::Local(a) => {
+            let p = a.join(rel);
+            arke_native::term::safe_local(&p).map_err(|e| e.to_string())?;
+            let m = std::fs::symlink_metadata(p).map_err(|e| e.to_string())?;
+            if !m.is_file() {
+                return Err(l("sync_invalid_dest"));
+            }
+            (m.len(), m.modified().ok())
+        }
+        Endpoint::Sftp(a) => {
+            check_parents(hub, a, rel, false)?;
+            let m = hub.stat(&sftp_join(a, rel)).map_err(|e| e.to_string())?;
+            if !matches!(m.kind, EntryKind::File) {
+                return Err(l("sync_invalid_dest"));
+            }
+            (m.size, m.modified)
+        }
+    };
+    if len != expected.size || modified != expected.modified {
+        return Err(l("changed_rescan"));
+    }
     match (from, to) {
         (Endpoint::Local(a), Endpoint::Local(b)) => {
-            let rel_path = Path::new(rel);
-            copy_local_atomic(&a.join(rel_path), &b.join(rel_path), &sink.stop, &sink.bytes)
+            copy_local_atomic(&a.join(rel), &b.join(target), &sink.stop, &sink.bytes)
         }
         (Endpoint::Local(a), Endpoint::Sftp(b)) => {
+            check_parents(hub, b, target, true)?;
             let src = a.join(rel);
-            let mut file = File::open(&src).map_err(|e| e.to_string())?;
-            let len = file.metadata().map_err(|e| e.to_string())?.len();
-            let dst = sftp_join(b, rel);
-            hub.upload_file(&src, &dst, &mut file, len, sink)
+            let mut f = File::open(&src).map_err(|e| e.to_string())?;
+            hub.upload_file(&src, &sftp_join(b, target), &mut f, len, sink)
                 .map_err(|e| e.to_string())
         }
         (Endpoint::Sftp(a), Endpoint::Local(b)) => {
-            let dst = b.join(rel);
-            let parent = dst.parent().ok_or_else(|| l("sync_invalid_dest"))?;
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            arke_native::term::safe_local(parent).map_err(|e| e.to_string())?;
-            let src = sftp_join(a, rel);
-            hub.download_file(&src, &dst, sink)
-                .map_err(|e| e.to_string())
+            arke_native::tools::download_new(&b.join(target), len, &sink.stop, |file| {
+                hub.download_to(&sftp_join(a, rel), file, sink)?;
+                Ok(())
+            })
+            .map_err(|e| e.to_string())
         }
-        (Endpoint::Sftp(_), Endpoint::Sftp(_)) => Err(l("sync_no_sftp_pair")),
+        _ => Err(l("sync_no_sftp_pair")),
     }
 }
-
+fn page_indices(rows: &[SyncRow], filter: SyncFilter, page: usize) -> (Vec<usize>, usize) {
+    let mut count = 0;
+    let mut shown = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        if match filter {
+            SyncFilter::All => true,
+            SyncFilter::Missing => row.is_missing(),
+            SyncFilter::Updates => !row.is_missing(),
+        } {
+            if count / PAGE_ROWS == page {
+                shown.push(i);
+            }
+            count += 1;
+        }
+    }
+    (shown, count.div_ceil(PAGE_ROWS).max(1))
+}
 pub(crate) struct SyncPanel {
     owner: WeakEntity<Workspace>,
     hub: Arc<Remotes>,
@@ -368,6 +464,7 @@ pub(crate) struct SyncPanel {
     rows: Vec<SyncRow>,
     preset: SyncPreset,
     filter: SyncFilter,
+    page: usize,
     scanning: bool,
     running: bool,
     truncated: bool,
@@ -405,6 +502,7 @@ impl SyncPanel {
             rows: Vec::new(),
             preset: SyncPreset::LeftToRight,
             filter: SyncFilter::All,
+            page: 0,
             scanning: false,
             running: false,
             truncated: false,
@@ -419,6 +517,25 @@ impl SyncPanel {
         panel
     }
 
+    pub(super) fn belongs_to(&self, ws: &Workspace, cx: &gpui::App) -> bool {
+        let Some(tab) = ws.tabs.get(ws.active) else {
+            return false;
+        };
+        let view_present = |view: &Entity<Explorer>| {
+            tab.panes
+                .iter()
+                .any(|p| p.view.entity_id() == view.entity_id())
+        };
+        if !view_present(&self.left_view) {
+            return false;
+        }
+        if let Some(right) = &self.right_view {
+            return view_present(right)
+                && self.left_view.read(cx).current_path() == Some(self.left_path.as_path())
+                && right.read(cx).current_path() == Some(self.right_path.as_path());
+        }
+        true
+    }
     fn rescan(&mut self, cx: &mut Context<Self>) {
         if self.running {
             return;
@@ -432,7 +549,9 @@ impl SyncPanel {
         let left_path = self.left_path.clone();
         let right_path = self.right_path.clone();
         let hub = Arc::clone(&self.hub);
-        let preset = self.preset;
+        self.rows.clear();
+        self.page = 0;
+        let current = stop.clone();
         cx.notify();
         cx.spawn(async move |weak, cx| {
             let res = cx
@@ -444,25 +563,42 @@ impl SyncPanel {
                         return Err(l("sync_no_sftp_pair"));
                     }
                     if let (Endpoint::Local(a), Endpoint::Local(b)) = (&l_ep, &r_ep) {
-                        let ac = a.canonicalize().map_err(|e| e.to_string())?.to_string_lossy().to_lowercase();
-                        let bc = b.canonicalize().map_err(|e| e.to_string())?.to_string_lossy().to_lowercase();
+                        let ac = a
+                            .canonicalize()
+                            .map_err(|e| e.to_string())?
+                            .to_string_lossy()
+                            .to_lowercase();
+                        let bc = b
+                            .canonicalize()
+                            .map_err(|e| e.to_string())?
+                            .to_string_lossy()
+                            .to_lowercase();
                         if Path::new(&ac).starts_with(&bc) || Path::new(&bc).starts_with(&ac) {
                             return Err(l("sync_separate_roots"));
                         }
                     }
                     let (lm, lt) = l_ep.scan(&hub, &stop)?;
                     let (rm, rt) = r_ep.scan(&hub, &stop)?;
-                    let mut rows = diff_maps(&lm, &rm);
-                    for row in &mut rows {
-                        row.applies_preset(preset);
-                    }
+                    let rows = diff_maps(&lm, &rm);
                     Ok::<_, String>((rows, lt || rt))
                 })
                 .await;
             let _ = weak.update(cx, |s, cx| {
+                if !Arc::ptr_eq(&s.stop, &current) {
+                    return;
+                }
                 s.scanning = false;
+                if current.load(Ordering::Relaxed) {
+                    s.status = l("sync_cancelled");
+                    s.rows.clear();
+                    cx.notify();
+                    return;
+                }
                 match res {
-                    Ok((rows, truncated)) => {
+                    Ok((mut rows, truncated)) => {
+                        for r in &mut rows {
+                            r.applies_preset(s.preset);
+                        }
                         s.truncated = truncated;
                         let count = rows.len();
                         s.rows = rows;
@@ -486,35 +622,25 @@ impl SyncPanel {
     }
 
     fn apply_preset(&mut self, preset: SyncPreset, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
         self.preset = preset;
+        self.page = 0;
         for row in &mut self.rows {
             row.applies_preset(preset);
         }
         cx.notify();
     }
 
-    fn visible_indices(&self) -> Vec<usize> {
-        self.rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| match self.filter {
-                SyncFilter::All => true,
-                SyncFilter::Missing => r.is_missing(),
-                SyncFilter::Updates => !r.is_missing(),
-            })
-            .map(|(i, _)| i)
-            .collect()
-    }
-
     fn execute(&mut self, cx: &mut Context<Self>) {
-        if self.running || self.scanning {
+        if self.running || self.scanning || self.truncated {
             return;
         }
-        let plan: Vec<(String, SyncDir)> = self
-            .rows
+        let (shown, _) = page_indices(&self.rows, self.filter, self.page);
+        let plan: Vec<_> = shown
             .iter()
-            .filter(|r| r.checked && r.dir != SyncDir::Skip)
-            .map(|r| (r.rel.clone(), r.dir))
+            .filter_map(|i| self.rows[*i].planned())
             .collect();
         if plan.is_empty() {
             return;
@@ -534,10 +660,14 @@ impl SyncPanel {
 
         let (prog_tx, prog_rx) = flume::bounded::<(usize, String)>(32);
         let weak_prog = cx.weak_entity();
+        let progress_stop = stop.clone();
         cx.spawn(async move |_, cx| {
             while let Ok((done, name)) = prog_rx.recv_async().await {
                 if weak_prog
                     .update(cx, |s, cx| {
+                        if !s.running || !Arc::ptr_eq(&s.stop, &progress_stop) {
+                            return;
+                        }
                         s.done_count = done;
                         s.status = format!(
                             "{} {}/{}  ·  {}  ·  {}",
@@ -567,24 +697,20 @@ impl SyncPanel {
                         stop: Arc::clone(&stop),
                         bytes,
                     };
-                    let mut created_l = HashSet::new();
-                    let mut created_r = HashSet::new();
+
                     let mut ok = 0usize;
                     let mut errs = Vec::new();
-                    for (idx, (rel, dir)) in plan.into_iter().enumerate() {
+                    for (idx, (rel, target, dir, expected)) in plan.into_iter().enumerate() {
                         if stop.load(Ordering::Relaxed) {
                             errs.push(l("sync_cancelled"));
                             break;
                         }
-                        let (src, dst, created) = match dir {
-                            SyncDir::LeftToRight => (&l_ep, &r_ep, &mut created_r),
-                            SyncDir::RightToLeft => (&r_ep, &l_ep, &mut created_l),
-                            SyncDir::Skip => continue,
+                        let (src, dst) = if dir == SyncDir::LeftToRight {
+                            (&l_ep, &r_ep)
+                        } else {
+                            (&r_ep, &l_ep)
                         };
-                        if let Endpoint::Sftp(u) = dst {
-                            let _ = ensure_sftp_parents(&hub, u, &rel, created);
-                        }
-                        match transfer_one(&hub, src, dst, &rel, &sink) {
+                        match transfer_one(&hub, src, dst, &rel, &target, &expected, &sink) {
                             Ok(()) => ok += 1,
                             Err(e) => errs.push(format!("{rel}: {e}")),
                         }
@@ -605,10 +731,18 @@ impl SyncPanel {
                 match outcome {
                     Ok((ok, errs)) if errs.is_empty() => {
                         s.status = format!("{} {ok}", l("sync_done"));
-                        s.rescan(cx);
+                        for r in &mut s.rows {
+                            r.checked = false;
+                        }
                     }
                     Ok((ok, errs)) => {
-                        s.status = format!("{} {ok} · {} {}: {}", l("sync_done"), l("sync_failed"), errs.len(), errs[0]);
+                        s.status = format!(
+                            "{} {ok} · {} {}: {}",
+                            l("sync_done"),
+                            l("sync_failed"),
+                            errs.len(),
+                            errs[0]
+                        );
                     }
                     Err(e) => s.status = e,
                 }
@@ -630,13 +764,11 @@ impl SyncPanel {
 
 impl Render for SyncPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected_count = self
-            .rows
+        let (visible, pages) = page_indices(&self.rows, self.filter, self.page);
+        let selected_count = visible
             .iter()
-            .filter(|r| r.checked && r.dir != SyncDir::Skip)
+            .filter(|i| self.rows[**i].planned().is_some())
             .count();
-        let visible = self.visible_indices();
-
         let header = div()
             .flex()
             .items_center()
@@ -678,7 +810,7 @@ impl Render for SyncPanel {
             .child(button(
                 "sync-exec",
                 format!("{} {selected_count}", l("sync_apply")),
-                selected_count > 0 && !self.running && !self.scanning,
+                selected_count > 0 && !self.running && !self.scanning && !self.truncated,
                 cx.listener(|s, _, _, cx| s.execute(cx)),
             ))
             .child(icon(
@@ -727,6 +859,10 @@ impl Render for SyncPanel {
                 l("sync_all"),
                 self.filter == SyncFilter::All,
                 cx.listener(|s, _, _, cx| {
+                    if s.running {
+                        return;
+                    }
+                    s.page = 0;
                     s.filter = SyncFilter::All;
                     cx.notify();
                 }),
@@ -736,6 +872,10 @@ impl Render for SyncPanel {
                 l("sync_flt_missing"),
                 self.filter == SyncFilter::Missing,
                 cx.listener(|s, _, _, cx| {
+                    if s.running {
+                        return;
+                    }
+                    s.page = 0;
                     s.filter = SyncFilter::Missing;
                     cx.notify();
                 }),
@@ -745,10 +885,39 @@ impl Render for SyncPanel {
                 l("sync_flt_updates"),
                 self.filter == SyncFilter::Updates,
                 cx.listener(|s, _, _, cx| {
+                    if s.running {
+                        return;
+                    }
+                    s.page = 0;
                     s.filter = SyncFilter::Updates;
                     cx.notify();
                 }),
             ))
+            .when(pages > 1, |d| {
+                d.child(button(
+                    "page-prev",
+                    "‹",
+                    false,
+                    cx.listener(|s, _, _, cx| {
+                        if !s.running {
+                            s.page = s.page.saturating_sub(1);
+                            cx.notify()
+                        }
+                    }),
+                ))
+                .child(format!("{}/{}", self.page + 1, pages))
+                .child(button(
+                    "page-next",
+                    "›",
+                    false,
+                    cx.listener(move |s, _, _, cx| {
+                        if !s.running {
+                            s.page = (s.page + 1).min(pages - 1);
+                            cx.notify()
+                        }
+                    }),
+                ))
+            })
             .child(div().flex_1())
             .child(theme::type_caption(
                 div()
@@ -776,7 +945,7 @@ impl Render for SyncPanel {
                     }),
             );
         } else {
-            for idx in visible.into_iter().take(500) {
+            for idx in visible {
                 let row = &self.rows[idx];
                 let check_label = if row.checked && row.dir != SyncDir::Skip {
                     "☑"
@@ -819,9 +988,18 @@ impl Render for SyncPanel {
                             check_label,
                             row.checked && row.dir != SyncDir::Skip,
                             cx.listener(move |s, _, _, cx| {
-                                let r = &mut s.rows[idx];
+                                if s.running {
+                                    return;
+                                }
+                                let Some(r) = s.rows.get_mut(idx) else {
+                                    return;
+                                };
                                 if r.dir == SyncDir::Skip {
-                                    r.dir = SyncDir::LeftToRight;
+                                    r.dir = if r.left.is_some() {
+                                        SyncDir::LeftToRight
+                                    } else {
+                                        SyncDir::RightToLeft
+                                    };
                                     r.checked = true;
                                 } else {
                                     r.checked = !r.checked;
@@ -830,7 +1008,15 @@ impl Render for SyncPanel {
                             }),
                         ))
                         .child(theme::type_dense(
-                            div().flex_1().min_w_0().truncate().child(row.rel.clone()),
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(if row.is_missing() {
+                                    row.rel.clone()
+                                } else {
+                                    format!("{} · {}.arke-copy", row.rel, l("copy_as"))
+                                }),
                         ))
                         .child(theme::type_caption(
                             div()
@@ -843,11 +1029,19 @@ impl Render for SyncPanel {
                             dir_label,
                             row.dir != SyncDir::Skip,
                             cx.listener(move |s, _, _, cx| {
-                                let r = &mut s.rows[idx];
+                                if s.running {
+                                    return;
+                                }
+                                let Some(r) = s.rows.get_mut(idx) else {
+                                    return;
+                                };
                                 r.dir = match r.dir {
-                                    SyncDir::LeftToRight => SyncDir::RightToLeft,
-                                    SyncDir::RightToLeft => SyncDir::Skip,
+                                    SyncDir::LeftToRight if r.right.is_some() => {
+                                        SyncDir::RightToLeft
+                                    }
+                                    SyncDir::Skip if r.left.is_none() => SyncDir::RightToLeft,
                                     SyncDir::Skip => SyncDir::LeftToRight,
+                                    _ => SyncDir::Skip,
                                 };
                                 r.checked = r.dir != SyncDir::Skip;
                                 cx.notify();
@@ -888,21 +1082,99 @@ impl Render for SyncPanel {
 mod tests {
     use super::*;
     #[test]
+    fn execute_matches_filtered_page() {
+        let mut left = BTreeMap::new();
+        let mut right = BTreeMap::new();
+        for n in 0..501 {
+            left.insert(
+                format!("f{n}"),
+                FileMeta {
+                    size: 1,
+                    modified: None,
+                },
+            );
+        }
+        right.insert(
+            "f1".into(),
+            FileMeta {
+                size: 3,
+                modified: None,
+            },
+        );
+        let mut r = diff_maps(&left, &right);
+        for row in &mut r {
+            row.applies_preset(SyncPreset::LeftToRight)
+        }
+        assert_eq!(page_indices(&r, SyncFilter::All, 0).0.len(), 500);
+        assert_eq!(page_indices(&r, SyncFilter::All, 1).0.len(), 1);
+        let update = page_indices(&r, SyncFilter::Updates, 0).0[0];
+        assert!(r[update].planned().is_none());
+        r[update].checked = true;
+        assert_eq!(r[update].planned().unwrap().1, "f1.arke-copy");
+        assert!(!page_indices(&r, SyncFilter::Missing, 0).0.contains(&update));
+        assert!(!valid_segment("..") && !valid_segment("a:b") && !valid_segment("NUL"));
+    }
+    #[test]
     fn diff_detects_missing_and_newer() {
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
         let t1 = t0 + Duration::from_secs(60);
         let mut l = BTreeMap::new();
         let mut r = BTreeMap::new();
-        l.insert("only_l.txt".into(), FileMeta { size: 10, modified: Some(t0) });
-        l.insert("same.txt".into(), FileMeta { size: 5, modified: Some(t0) });
-        r.insert("same.txt".into(), FileMeta { size: 5, modified: Some(t0) });
-        l.insert("upd.txt".into(), FileMeta { size: 8, modified: Some(t1) });
-        r.insert("upd.txt".into(), FileMeta { size: 8, modified: Some(t0) });
-        r.insert("only_r.txt".into(), FileMeta { size: 3, modified: Some(t0) });
+        l.insert(
+            "only_l.txt".into(),
+            FileMeta {
+                size: 10,
+                modified: Some(t0),
+            },
+        );
+        l.insert(
+            "same.txt".into(),
+            FileMeta {
+                size: 5,
+                modified: Some(t0),
+            },
+        );
+        r.insert(
+            "same.txt".into(),
+            FileMeta {
+                size: 5,
+                modified: Some(t0),
+            },
+        );
+        l.insert(
+            "upd.txt".into(),
+            FileMeta {
+                size: 8,
+                modified: Some(t1),
+            },
+        );
+        r.insert(
+            "upd.txt".into(),
+            FileMeta {
+                size: 8,
+                modified: Some(t0),
+            },
+        );
+        r.insert(
+            "only_r.txt".into(),
+            FileMeta {
+                size: 3,
+                modified: Some(t0),
+            },
+        );
         let rows = diff_maps(&l, &r);
         assert_eq!(rows.len(), 3);
-        assert_eq!(rows.iter().find(|x| x.rel == "only_l.txt").unwrap().kind, DiffKind::OnlyLeft);
-        assert_eq!(rows.iter().find(|x| x.rel == "upd.txt").unwrap().kind, DiffKind::LeftNewer);
-        assert_eq!(rows.iter().find(|x| x.rel == "only_r.txt").unwrap().kind, DiffKind::OnlyRight);
+        assert_eq!(
+            rows.iter().find(|x| x.rel == "only_l.txt").unwrap().kind,
+            DiffKind::OnlyLeft
+        );
+        assert_eq!(
+            rows.iter().find(|x| x.rel == "upd.txt").unwrap().kind,
+            DiffKind::LeftNewer
+        );
+        assert_eq!(
+            rows.iter().find(|x| x.rel == "only_r.txt").unwrap().kind,
+            DiffKind::OnlyRight
+        );
     }
 }

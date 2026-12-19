@@ -274,6 +274,8 @@ struct Dismissed {
 /// Autocomplete while typing a path.
 #[derive(Default)]
 struct Suggest {
+    /// When present, items are command/source pairs for this folder, never navigation targets.
+    command_dir: Option<PathBuf>,
     items: Vec<(String, PathBuf)>,
     highlighted: Option<usize>,
     /// Last listed folder, so typing doesn't reread on every keystroke. Whole entries are kept
@@ -292,6 +294,7 @@ pub(crate) type SlotWidth = Rc<Cell<Pixels>>;
 impl Suggest {
     /// No suggestions, and no listing in flight is wanted any more.
     fn clear(&mut self) {
+        self.command_dir = None;
         self.items.clear();
         self.highlighted = None;
         self.request = 0;
@@ -299,6 +302,9 @@ impl Suggest {
 
     /// The highlighted suggestion.
     fn chosen(&self) -> Option<PathBuf> {
+        if self.command_dir.is_some() {
+            return None;
+        }
         let ix = self.highlighted?;
         self.items.get(ix).map(|(_, p)| p.clone())
     }
@@ -719,8 +725,90 @@ impl Explorer {
 
     /// Input changed: filter the cached listing right away, or list in the background if not
     /// cached.
+    fn query_commands(&mut self, text: String, cx: &mut Context<Self>) {
+        self.clear_suggestions();
+        cx.notify();
+        if self.path_bar.on_home() || self.on_remote() || !arke_native::enabled("commands", false) {
+            return;
+        }
+        let Some(dir) = self.current_path().map(Path::to_owned) else {
+            return;
+        };
+        let store = crate::settings::SettingsStore::global(cx);
+        let settings = &store.read(cx).settings;
+        let (project, global) = (settings.project_commands, settings.global_commands);
+        let id = next_request();
+        self.path_bar.suggest.command_dir = Some(dir.clone());
+        self.path_bar.suggest.request = id;
+        cx.spawn(async move |me, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(85))
+                .await;
+            if !me
+                .update(cx, |s, _| s.path_bar.suggest.request == id)
+                .unwrap_or(false)
+            {
+                return;
+            }
+            let root = dir.clone();
+            let query = text[1..].trim().to_owned();
+            let rows = cx
+                .background_executor()
+                .spawn(async move {
+                    arke_native::history::suggest(&root, &query, project, global)
+                        .unwrap_or_default()
+                })
+                .await;
+            let _ = me.update(cx, |s, cx| {
+                if s.path_bar.suggest.request != id
+                    || !s.path_bar.editing
+                    || s.current_path() != Some(dir.as_path())
+                    || s.path_bar.input.read(cx).text() != text
+                {
+                    return;
+                }
+                s.path_bar.suggest.items = rows
+                    .into_iter()
+                    .map(|r| (r.text, PathBuf::from(r.dir)))
+                    .collect();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn fill_suggestion(&mut self, ix: Option<usize>, cx: &mut Context<Self>) -> bool {
+        let list = &self.path_bar.suggest;
+        let Some(dir) = list.command_dir.as_deref() else {
+            return false;
+        };
+        if Some(dir) != self.current_path() || self.on_remote() {
+            return false;
+        }
+        let Some((cmd, _)) = list
+            .items
+            .get(ix.or(list.highlighted).unwrap_or(0))
+            .cloned()
+        else {
+            return false;
+        };
+        self.clear_suggestions();
+        self.path_bar
+            .input
+            .update(cx, |input, cx| input.replace_text(cmd, cx));
+        cx.notify();
+        true
+    }
+
     pub(super) fn refresh_suggestions(&mut self, cx: &mut Context<Self>) {
         let text = self.path_bar.input.read(cx).text().to_owned();
+        if text.starts_with('>') {
+            self.query_commands(text, cx);
+            return;
+        }
+        if self.path_bar.suggest.command_dir.is_some() {
+            self.clear_suggestions();
+        }
         let expanded = self.services.shell.expand_env(&text);
         let base = self
             .display_path()
@@ -763,12 +851,19 @@ impl Explorer {
     }
 
     /// Selected suggestion (Enter goes there).
+    pub(super) fn command_highlighted(&self) -> bool {
+        self.path_bar.suggest.command_dir.is_some() && self.path_bar.suggest.highlighted.is_some()
+    }
+
     pub(super) fn chosen_suggestion(&self) -> Option<PathBuf> {
         self.path_bar.suggest.chosen()
     }
 
     /// Tab: complete the selected suggestion (or the first) and append `\` for the next level.
     fn complete_suggestion(&mut self, cx: &mut Context<Self>) {
+        if self.fill_suggestion(None, cx) || self.path_bar.suggest.command_dir.is_some() {
+            return;
+        }
         let ix = self.path_bar.suggest.highlighted.unwrap_or(0);
         let Some((_, path)) = self.path_bar.suggest.items.get(ix).cloned() else {
             return;
@@ -1584,18 +1679,38 @@ impl Explorer {
             .enumerate()
             .map(|(ix, (name, path))| {
                 let path = path.clone();
-                folder_row(
-                    ("path-suggest", ix),
-                    name.clone(),
-                    self.path_bar.suggest.highlighted == Some(ix),
-                    false,
-                )
+                let is_command = self.path_bar.suggest.command_dir.is_some();
+                let request = self.path_bar.suggest.request;
+                let selected = self.path_bar.suggest.highlighted == Some(ix);
+                let row = if is_command {
+                    let label = if self.current_path() == Some(path.as_path()) {
+                        name.clone()
+                    } else {
+                        format!("{}   ·   {}", name, path.display())
+                    };
+                    MenuRow::new(("cmd-suggest", ix), label)
+                        .highlighted(selected)
+                        .into_div()
+                        .when(
+                            selected,
+                            gpui::StatefulInteractiveElement::a11y_focus_override,
+                        )
+                } else {
+                    folder_row(("path-suggest", ix), name.clone(), selected, false)
+                };
+                row
                 // Navigate on mouse down; on click the input has already lost focus and the list is
                 // gone.
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
+                        if request!=this.path_bar.suggest.request {return}
+                        if is_command{
+                            window.prevent_default();
+                            this.fill_suggestion(Some(ix),cx);
+                            return
+                        }
                         this.stop_edit_path(window, cx);
                         this.open_from_path_bar(path.clone(), cx);
                     }),
@@ -1610,7 +1725,14 @@ impl Explorer {
                         .aria_label(t!("a11y.subfolders"))
                         .w(bar.size.width.max(popup_w()))
                         .children(rows)
-                        .child(note(t!("path.suggest_hint").into_owned())),
+                        .child(note(
+                            if self.path_bar.suggest.command_dir.is_some() {
+                                t!("native.cmd_suggest_hint")
+                            } else {
+                                t!("path.suggest_hint")
+                            }
+                            .into_owned(),
+                        )),
                 ),
         )
         .with_priority(1)
@@ -2050,6 +2172,10 @@ impl Explorer {
         path_field(self.path_bar.editing)
     }
 
+    pub(crate) fn mock_command_suggestion(&mut self, text: &str) {
+        self.path_bar.suggest.command_dir = self.current_path().map(Path::to_owned);
+        self.path_bar.suggest.items = vec![(text.into(), PathBuf::from(r"C:\other"))];
+    }
     /// Tests: current autocomplete entries.
     pub(crate) fn suggestion_names(&self) -> Vec<String> {
         self.path_bar

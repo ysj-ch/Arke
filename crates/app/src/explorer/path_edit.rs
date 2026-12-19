@@ -146,6 +146,18 @@ impl Explorer {
     }
 
     pub(super) fn confirm_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.path_bar.input.read(cx).text().to_owned();
+        if let Some(query) = current.strip_prefix('>') {
+            if !query.trim().is_empty() || self.command_highlighted() {
+                self.fill_suggestion(None, cx);
+                return;
+            }
+            self.stop_edit_path(window, cx);
+            if !self.on_remote() && arke_native::enabled("commands", false) {
+                cx.emit(super::ExplorerEvent::DockPanel("commands"));
+            }
+            return;
+        }
         // An autocomplete item was picked with the arrow keys: go there.
         if let Some(target) = self.chosen_suggestion() {
             self.stop_edit_path(window, cx);
@@ -158,8 +170,7 @@ impl Explorer {
         if self.path_bar.on_home() && text.trim().is_empty() {
             return;
         }
-        if text.trim() == ">" && arke_core::network_policy::active().is_some_and(|p| p.tools) {
-            cx.emit(super::ExplorerEvent::DockPanel("commands"));
+        if text.trim_start().starts_with('>') {
             return;
         }
         if let Some(page) = self.typed_web_page(&text, cx) {

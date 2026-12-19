@@ -464,9 +464,48 @@ impl SftpConn {
         self.sftp.open(path).await.map_err(sftp_error)
     }
 
-    /// Creates (or truncates) for writing.
-    pub(crate) async fn create(&self, path: &str) -> RemoteResult<russh_sftp::client::fs::File> {
-        self.sftp.create(path).await.map_err(sftp_error)
+    /// Stage an upload in its destination directory. Never open the original for writing.
+    pub(crate) async fn stage_upload(
+        &self,
+        path: &str,
+    ) -> RemoteResult<(String, russh_sftp::client::fs::File)> {
+        use russh_sftp::protocol::{FileAttributes, OpenFlags};
+        self.require_absent(path).await?;
+        let mut random = [0; 16];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random)
+            .map_err(|_| RemoteError::Denied)?;
+        let (dir, _) = path.rsplit_once('/').ok_or(RemoteError::Denied)?;
+        let tmp = format!("{dir}/.arke-{:032x}.part", u128::from_le_bytes(random));
+        let mut attr = FileAttributes::empty();
+        attr.permissions = Some(0o600);
+        let file = self
+            .sftp
+            .open_with_flags_and_attributes(
+                tmp.clone(),
+                OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+                attr,
+            )
+            .await
+            .map_err(sftp_error)?;
+        Ok((tmp, file))
+    }
+
+    async fn require_absent(&self, path: &str) -> RemoteResult<()> {
+        match self.sftp.symlink_metadata(path).await.map_err(sftp_error) {
+            Err(RemoteError::NotFound) => Ok(()),
+            Ok(_) => Err(RemoteError::Exists),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) async fn publish_upload(&self, tmp: &str, path: &str, len: u64) -> RemoteResult<()> {
+        let info = self.sftp.symlink_metadata(tmp).await.map_err(sftp_error)?;
+        if !info.file_type().is_file() || info.size != Some(len) {
+            return Err(RemoteError::Lost);
+        }
+        self.require_absent(path).await?;
+        // SFTP v3 RENAME is no-replace. Never use the replacing POSIX extension here.
+        self.sftp.rename(tmp, path).await.map_err(sftp_error)
     }
 
     /// Up to `len` bytes from the start.

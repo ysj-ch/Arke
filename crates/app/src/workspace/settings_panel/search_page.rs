@@ -354,20 +354,57 @@ pub(super) fn remember_commands(p: &Page<'_>, _: &mut Context<SettingsPanel>) ->
     )
 }
 
-pub(super) fn record_folder_commands(
-    p: &Page<'_>,
-    _: &mut Context<SettingsPanel>,
-) -> AnyElement {
+pub(super) fn record_folder_commands(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
     sub_row_with(
         t!("native.record_cmds"),
         Some(t!("native.record_cmds_desc")),
+        switch("record-folder-commands", p.s.record_folder_commands, |st| {
+            st.record_folder_commands = !st.record_folder_commands;
+        }),
+    )
+}
+
+pub(super) fn record_terminal_commands(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    sub_row_with(
+        t!("native.record_terminal_commands"),
+        Some(t!("native.record_terminal_commands_desc")),
         switch(
-            "record-folder-commands",
-            p.s.record_folder_commands,
+            "record-terminal-commands",
+            p.s.record_terminal_commands,
             |st| {
-                st.record_folder_commands = !st.record_folder_commands;
+                st.record_terminal_commands = !st.record_terminal_commands;
             },
         ),
+    )
+}
+
+pub(super) fn record_shell_commands(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    sub_row_with(
+        t!("native.record_shell_commands"),
+        Some(t!("native.record_shell_commands_desc")),
+        switch("record-shell-commands", p.s.record_shell_commands, |st| {
+            st.record_shell_commands = !st.record_shell_commands;
+        }),
+    )
+}
+
+pub(super) fn project_commands(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    sub_row_with(
+        t!("native.project_commands"),
+        Some(t!("native.project_commands_desc")),
+        switch("project-commands", p.s.project_commands, |st| {
+            st.project_commands = !st.project_commands;
+        }),
+    )
+}
+
+pub(super) fn global_commands(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    sub_row_with(
+        t!("native.global_commands"),
+        Some(t!("native.global_commands_desc")),
+        switch("global-commands", p.s.global_commands, |st| {
+            st.global_commands = !st.global_commands;
+        }),
     )
 }
 

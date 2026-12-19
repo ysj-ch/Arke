@@ -446,6 +446,7 @@ version = "0.13.2"
 dependencies = [
  "anyhow",
  "arke-core",
+ "base64 0.22.1",
  "crc32fast",
  "flume",
  "md-5 0.10.6",

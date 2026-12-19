@@ -966,6 +966,10 @@ pub(crate) struct Settings {
     pub(crate) remember_commands: bool,
     /// Automatically record address-bar commands per folder (DPAPI encrypted; never records terminal keys).
     pub(crate) record_folder_commands: bool,
+    pub(crate) record_terminal_commands: bool,
+    pub(crate) record_shell_commands: bool,
+    pub(crate) project_commands: bool,
+    pub(crate) global_commands: bool,
     /// Home lists the files recently used (Windows' own list), unless this is off (#710 #1021).
     pub(crate) home_recent_files: bool,
     /// Network locations added to global search by the user. One index each; the last index is used when offline.
@@ -1312,7 +1316,12 @@ impl Default for Settings {
             search_history: true,
             remember_folders: true,
             remember_commands: true,
-            record_folder_commands: false,
+            record_folder_commands: arke_core::network_policy::active()
+                .is_some_and(|p| p.command_history),
+            record_terminal_commands: false,
+            record_shell_commands: false,
+            project_commands: true,
+            global_commands: false,
             home_recent_files: true,
             net_places: Vec::new(),
             net_places_removed: Vec::new(),
@@ -2809,6 +2818,28 @@ mod tests {
             .insert("Tools / 01_one".into(), "-".into());
         let again = parse_settings(&serde_json::to_vec(&back).unwrap(), path).unwrap();
         assert_eq!(again.menu_pin_owners["Tools / 01_one"], "-", "only once");
+    }
+
+    #[test]
+    fn command_capture_is_opt_in_and_round_trips_independently() {
+        let path = Path::new("settings.json");
+        let mut s = parse_settings(br#"{"record_folder_commands":true}"#, path).unwrap();
+        assert!(
+            s.record_folder_commands && !s.record_terminal_commands && !s.record_shell_commands
+        );
+        assert!(s.project_commands && !s.global_commands);
+        s.record_folder_commands = false;
+        s.record_terminal_commands = true;
+        s.record_shell_commands = true;
+        s.project_commands = false;
+        s.global_commands = true;
+        let stored = parse_settings(&serde_json::to_vec(&s).unwrap(), path).unwrap();
+        assert!(
+            !stored.record_folder_commands
+                && stored.record_terminal_commands
+                && stored.record_shell_commands
+        );
+        assert!(!stored.project_commands && stored.global_commands);
     }
 
     /// Each kind of history can be turned off on its own, and all are on until then (#977).

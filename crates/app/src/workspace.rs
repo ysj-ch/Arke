@@ -654,6 +654,8 @@ impl Workspace {
         });
         // Repaint when settings change (pins, favorites, tab layout, ...).
         let store = SettingsStore::global(cx);
+        cx.on_release(|this: &mut Self, cx| this.release_console(cx))
+            .detach();
         let settings = cx.observe_in(&store, window, |this: &mut Self, store, window, cx| {
             this.sync_look(window, cx);
             this.start_from_settings(&store, window, cx);

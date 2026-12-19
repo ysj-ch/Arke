@@ -60,7 +60,7 @@ impl Render for Workspace {
         self.tab_layout.borrow_mut().clear();
         self.sync_locks(cx);
         self.sync_panes(cx);
-        self.panel_context(cx);
+        self.schedule_panel_context(cx);
         self.settings_follow_navigation(cx);
         self.recycle_follow_navigation(cx);
         self.home_follow_navigation(cx);
@@ -117,11 +117,14 @@ impl Render for Workspace {
             // Under everything else.
             .children(super::grain::frame_layer())
             .when(
-                self.dividers.panes || self.dividers.sidebar,
+                self.dividers.panes
+                    || self.dividers.sidebar
+                    || (self.dividers.dock && self.dock.mode == "right"),
                 gpui::Styled::cursor_col_resize,
             )
             .when(
-                self.sidebar.read(cx).places_divider.is_some(),
+                self.sidebar.read(cx).places_divider.is_some()
+                    || (self.dividers.dock && self.dock.mode != "right"),
                 gpui::Styled::cursor_row_resize,
             )
             .on_action(cx.listener(Self::new_tab))

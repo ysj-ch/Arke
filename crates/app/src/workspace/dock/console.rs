@@ -4,33 +4,118 @@ use crate::{
     native_ui::{button, icon},
     theme,
 };
-use arke_native::{Layout, term, vt100};
+use arke_native::{Layout, ssh_config::SshHost, term, vt100};
 use gpui::{
-    ClipboardItem, FocusHandle, HighlightStyle, KeyDownEvent, MouseButton, ScrollEvent, StyledText,
-    WeakEntity,
+    Bounds, ClipboardItem, ElementInputHandler, EntityInputHandler, FocusHandle, HighlightStyle,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollEvent, StyledText, Task, UTF16Selection, WeakEntity, point,
 };
 use std::{
     cell::Cell,
+    ops::Range,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
+
 type Parser = vt100::Parser<term::Prompt>;
+type CellPos = (usize, usize);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PasteKind {
+    Direct,
+    ConfirmMultiline,
+    Reject,
+}
+
+fn classify_paste(text: &str) -> PasteKind {
+    if text.is_empty() || text.len() > 16384 {
+        return PasteKind::Reject;
+    }
+    let mut multiline = false;
+    for ch in text.chars() {
+        if matches!(ch, '\n' | '\r' | '\t') {
+            multiline = true;
+        } else if ch.is_control() {
+            return PasteKind::Reject;
+        }
+    }
+    if multiline {
+        PasteKind::ConfirmMultiline
+    } else {
+        PasteKind::Direct
+    }
+}
+
+fn normalize_selection(a: CellPos, b: CellPos) -> (CellPos, CellPos) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+fn in_selection(sel: Option<(CellPos, CellPos)>, row: usize, col: usize) -> bool {
+    let Some((a, b)) = sel else {
+        return false;
+    };
+    let (start, end) = normalize_selection(a, b);
+    if start == end {
+        return false;
+    }
+    let pos = (row, col);
+    pos >= start && pos <= end
+}
+
+fn extract_selection(screen: &vt100::Screen, a: CellPos, b: CellPos) -> String {
+    let (start, end) = normalize_selection(a, b);
+    let (rows, cols) = screen.size();
+    let max_row = usize::from(rows).saturating_sub(1);
+    let max_col = usize::from(cols).saturating_sub(1);
+    if start == end {
+        return String::new();
+    }
+    let mut lines = Vec::new();
+    for r in start.0.min(max_row)..=end.0.min(max_row) {
+        let c_start = if r == start.0 { start.1 } else { 0 };
+        let c_end = if r == end.0 {
+            end.1.min(max_col)
+        } else {
+            max_col
+        };
+        let mut line = String::new();
+        for c in c_start..=c_end {
+            if let Some(cell) = screen.cell(r as u16, c as u16) {
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                if cell.has_contents() {
+                    line.push_str(cell.contents());
+                } else {
+                    line.push(' ');
+                }
+            }
+        }
+        lines.push(line.trim_end().to_owned());
+    }
+    lines.join("\n")
+}
+
 pub(super) struct Session {
+    id: u64,
     name: String,
     dir: PathBuf,
     shell: String,
     tx: flume::Sender<term::Control>,
-    rx: flume::Receiver<Vec<u8>>,
     parser: Parser,
     at_prompt: bool,
     done: bool,
     pending: Option<PathBuf>,
     last: Instant,
+    selection: Option<(CellPos, CellPos)>,
+    _reader: Task<()>,
+    _follow: Option<Task<()>>,
 }
+
 impl Session {
     fn send(&mut self, data: Vec<u8>) -> bool {
-        if data.is_empty() || data.len() > 16384 || self.done {
+        if data.is_empty() || data.len() > 20000 || self.done {
             return false;
         }
         self.parser.screen_mut().set_scrollback(0);
@@ -54,53 +139,26 @@ impl Session {
             _ => false,
         }
     }
-    fn pump(&mut self) -> (bool, Option<PathBuf>) {
-        let mut changed = false;
-        let mut path = None;
-        for _ in 0..24 {
-            match self.rx.try_recv() {
-                Ok(b) => {
-                    changed = true;
-                    self.parser.process(&b);
-                    if let Some(data) = self.parser.callbacks_mut().answer.take() {
-                        let _ = self.tx.try_send((data, 0, 0));
-                    }
-                    if let Some(hint) = self.parser.callbacks_mut().path.take()
-                        && self.shell == "PowerShell"
-                        && valid_hint(&hint)
-                    {
-                        self.at_prompt = true;
-                        let dest = PathBuf::from(hint);
-                        if dest != self.dir {
-                            path = Some(dest.clone());
-                            self.dir = dest;
-                        }
-                    }
-                }
-                Err(flume::TryRecvError::Disconnected) => {
-                    if !self.done {
-                        self.done = true;
-                        changed = true
-                    }
-                    break;
-                }
-                Err(_) => break,
+    fn process_bytes(&mut self, b: &[u8]) -> Option<PathBuf> {
+        self.parser.process(b);
+        if let Some(data) = self.parser.callbacks_mut().answer.take() {
+            let _ = self.tx.try_send((data, 0, 0));
+        }
+        if let Some(hint) = self.parser.callbacks_mut().path.take()
+            && self.shell == "PowerShell"
+            && valid_hint(&hint)
+        {
+            self.at_prompt = true;
+            let dest = PathBuf::from(hint);
+            if dest != self.dir {
+                self.dir = dest.clone();
+                return Some(dest);
             }
         }
-        if self.last.elapsed() > Duration::from_millis(400)
-            && let Some(dir) = self.pending.take()
-            && self.at_prompt
-            && !self.done
-            && self.shell == "PowerShell"
-            && dir != self.dir
-            && let Ok(cmd) = term::powershell_path(&dir.to_string_lossy())
-        {
-            self.send(format!("{cmd}\r").into_bytes());
-            changed = true;
-        }
-        (changed, path)
+        None
     }
 }
+
 fn valid_hint(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() >= 3
@@ -110,6 +168,7 @@ fn valid_hint(s: &str) -> bool {
         && !s.chars().any(char::is_control)
         && !s[3..].split('\\').any(|x| matches!(x, "." | ".."))
 }
+
 pub(super) struct Console {
     owner: WeakEntity<Workspace>,
     main: gpui::AnyWindowHandle,
@@ -118,13 +177,22 @@ pub(super) struct Console {
     pub(super) dir: PathBuf,
     pub(super) layout: Layout,
     pub(super) tabs: Vec<Session>,
+    next_id: u64,
     active: usize,
     menu: &'static str,
     notice: String,
     area: Rc<Cell<(u16, u16)>>,
+    cell_metrics: Rc<Cell<(f32, f32)>>,
+    body_bounds: Rc<Cell<Bounds<Pixels>>>,
+    selecting: bool,
+    paste_pending: Option<String>,
+    ime_text: String,
+    ime_marked: Option<Range<usize>>,
     serials: Vec<String>,
+    ssh_hosts: Vec<SshHost>,
     baud: u32,
 }
+
 impl Console {
     pub(super) fn new(
         owner: WeakEntity<Workspace>,
@@ -133,17 +201,6 @@ impl Console {
         dir: PathBuf,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.spawn(async move |weak, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(34))
-                    .await;
-                if !weak.update(cx, |this, cx| this.tick(cx)).unwrap_or(false) {
-                    break;
-                }
-            }
-        })
-        .detach();
         Self {
             owner,
             main,
@@ -156,76 +213,101 @@ impl Console {
                 Layout::load()
             },
             tabs: vec![],
+            next_id: 1,
             active: 0,
             menu: "",
             notice: String::new(),
             area: Rc::new(Cell::new((92, 16))),
+            cell_metrics: Rc::new(Cell::new((8., 19.6))),
+            body_bounds: Rc::new(Cell::new(Bounds::default())),
+            selecting: false,
+            paste_pending: None,
+            ime_text: String::new(),
+            ime_marked: None,
             serials: vec![],
+            ssh_hosts: vec![],
             baud: 115200,
         }
     }
-    fn tick(&mut self, cx: &mut Context<Self>) -> bool {
+
+    pub(super) fn sync_pty_size(&mut self) {
+        let (cols, rows) = self.area.get();
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            t.resize(cols, rows);
+        }
+    }
+
+    fn on_session_output(
+        &mut self,
+        id: u64,
+        chunks: Vec<Vec<u8>>,
+        disconnected: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.owner.upgrade().is_none() {
             self.tabs.clear();
-            let h = cx.windows().into_iter().find(|w| {
-                w.downcast::<Console>()
-                    .is_some_and(|h| h.entity(cx).is_ok_and(|v| v.entity_id() == cx.entity_id()))
-            });
-            if let Some(w) = h {
-                cx.defer(move |cx| {
-                    let _ = w.update(cx, |_, win, _| win.remove_window());
-                });
-            }
-            return false;
+            return;
         }
-        let (cols, rows) = self.area.get();
-        for (i, t) in self.tabs.iter_mut().enumerate() {
-            if i == self.active {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let is_active = idx == self.active;
+        let mut follow_to = None;
+        {
+            let t = &mut self.tabs[idx];
+            for b in chunks {
+                if let Some(path) = t.process_bytes(&b) {
+                    follow_to = Some(path);
+                }
+            }
+            if disconnected {
+                t.done = true;
+            }
+            if is_active {
+                let (cols, rows) = self.area.get();
                 t.resize(cols, rows);
             }
-            let (changed, path) = t.pump();
-            if changed {
-                cx.notify()
-            }
-            if i == self.active
-                && self.layout.follow == 2
-                && let Some(to) = path
-                && self.dir != to
-                && RemoteUrl::from_path(&self.dir).is_none()
-            {
-                let owner = self.owner.clone();
-                let prior = self.dir.clone();
-                cx.spawn(async move |_, cx| {
-                    if cx
-                        .background_executor()
-                        .spawn(async move { term::safe_local(&to).is_ok().then_some(to) })
-                        .await
-                        .is_some_and(|dest| {
-                            owner
-                                .update(cx, |s, cx| {
-                                    if s.dock.shown
-                                        && !s.page_shown()
-                                        && s.active_view().read(cx).current_path()
-                                            == Some(prior.as_path())
-                                    {
-                                        s.active_view().clone().update(cx, |v, cx| {
-                                            v.navigate(dest, arke_core::NavKind::New, cx)
-                                        });
-                                    }
-                                })
-                                .is_ok()
-                        })
-                    {}
-                })
-                .detach()
-            }
         }
-        true
+        if is_active
+            && self.layout.follow == 2
+            && let Some(to) = follow_to
+            && self.dir != to
+            && RemoteUrl::from_path(&self.dir).is_none()
+        {
+            let owner = self.owner.clone();
+            let prior = self.dir.clone();
+            cx.spawn(async move |_, cx| {
+                if cx
+                    .background_executor()
+                    .spawn(async move { term::safe_local(&to).is_ok().then_some(to) })
+                    .await
+                    .is_some_and(|dest| {
+                        owner
+                            .update(cx, |s, cx| {
+                                if s.dock.shown
+                                    && !s.page_shown()
+                                    && s.active_view().read(cx).current_path()
+                                        == Some(prior.as_path())
+                                {
+                                    s.active_view().clone().update(cx, |v, cx| {
+                                        v.navigate(dest, arke_core::NavKind::New, cx)
+                                    });
+                                }
+                            })
+                            .is_ok()
+                    })
+                {}
+            })
+            .detach();
+        }
+        cx.notify();
     }
+
     pub(super) fn folder_changed(&mut self, dir: PathBuf, shown: bool, cx: &mut Context<Self>) {
         self.dir = dir.clone();
         if let Some(t) = self.tabs.get_mut(self.active) {
             t.pending = None;
+            t._follow = None;
             if shown
                 && t.shell == "PowerShell"
                 && self.layout.follow != 0
@@ -233,35 +315,68 @@ impl Console {
                 && dir != t.dir
                 && valid_hint(&dir.to_string_lossy())
             {
-                let target = dir.clone();
+                let target = dir;
                 self.notice.clear();
                 t.last = Instant::now();
-                let tx = t.tx.clone();
+                let id = t.id;
                 let stamp = t.last;
-                cx.spawn(async move |me, cx| {
+                let task = cx.spawn(async move |me, cx| {
+                    let check_target = target.clone();
                     let checked = cx
                         .background_executor()
-                        .spawn(async move { term::safe_local(&target).is_ok().then_some(target) })
+                        .spawn(async move {
+                            term::safe_local(&check_target)
+                                .is_ok()
+                                .then_some(check_target)
+                        })
                         .await;
-                    if let Some(dest) = checked {
-                        let _ = me.update(cx, |s, _| {
+                    let Some(dest) = checked else {
+                        return;
+                    };
+                    let ok = me
+                        .update(cx, |s, _| {
                             if s.dir == dest
                                 && s.layout.follow != 0
                                 && let Some(session) = s.tabs.get_mut(s.active)
-                                && session.tx.same_channel(&tx)
+                                && session.id == id
                                 && session.at_prompt
                                 && session.last == stamp
                                 && session.dir != dest
                             {
                                 session.pending = Some(dest);
+                                true
+                            } else {
+                                false
                             }
-                        });
+                        })
+                        .unwrap_or(false);
+                    if !ok {
+                        return;
                     }
-                })
-                .detach();
+                    cx.background_executor()
+                        .timer(Duration::from_millis(400))
+                        .await;
+                    let _ = me.update(cx, |s, cx| {
+                        if let Some(session) = s.tabs.get_mut(s.active)
+                            && session.id == id
+                            && session.last == stamp
+                            && let Some(dest) = session.pending.take()
+                            && session.at_prompt
+                            && !session.done
+                            && session.shell == "PowerShell"
+                            && dest != session.dir
+                            && let Ok(cmd) = term::powershell_path(&dest.to_string_lossy())
+                        {
+                            session.send(format!("{cmd}\r").into_bytes());
+                            cx.notify();
+                        }
+                    });
+                });
+                t._follow = Some(task);
             }
         }
     }
+
     pub(super) fn open_current(&mut self, cx: &mut Context<Self>) {
         if let Some(idx) = self.tabs.iter().position(|t| t.matches(&self.dir)) {
             self.active = idx;
@@ -280,6 +395,24 @@ impl Console {
         };
         self.start(kind, cx)
     }
+
+    fn reconnect_active(&mut self, cx: &mut Context<Self>) {
+        let Some(old) = self.tabs.get(self.active) else {
+            return;
+        };
+        if !old.done {
+            return;
+        }
+        let shell = old.shell.clone();
+        let dir = old.dir.clone();
+        self.tabs.remove(self.active);
+        self.active = self.active.saturating_sub(1);
+        let prev = self.dir.clone();
+        self.dir = dir;
+        self.start(&shell, cx);
+        self.dir = prev;
+    }
+
     fn start(&mut self, kind: &str, cx: &mut Context<Self>) {
         self.menu = "";
         self.notice.clear();
@@ -325,9 +458,10 @@ impl Console {
         } else {
             kind.to_owned()
         };
+        let (cols, rows) = self.area.get();
         let parser = vt100::Parser::new_with_callbacks(
-            16,
-            92,
+            rows.clamp(2, 100),
+            cols.clamp(8, 320),
             2200,
             term::Prompt {
                 token: token.clone(),
@@ -371,21 +505,57 @@ impl Console {
             self.notice = e.to_string();
             return;
         }
+        let id = self.next_id;
+        self.next_id += 1;
+        let reader = cx.spawn(async move |weak, cx| {
+            loop {
+                match rx.recv_async().await {
+                    Ok(first) => {
+                        let mut batch = vec![first];
+                        for _ in 0..63 {
+                            match rx.try_recv() {
+                                Ok(more) => batch.push(more),
+                                Err(_) => break,
+                            }
+                        }
+                        if weak
+                            .update(cx, |this, cx| {
+                                this.on_session_output(id, batch, false, cx)
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.on_session_output(id, Vec::new(), true, cx)
+                        });
+                        break;
+                    }
+                }
+            }
+        });
+        let _ = tx.try_send((vec![], cols, rows));
         self.tabs.push(Session {
+            id,
             name,
             dir,
             shell: kind.into(),
             tx,
-            rx,
             parser,
             at_prompt: false,
             done: false,
             pending: None,
             last: Instant::now(),
+            selection: None,
+            _reader: reader,
+            _follow: None,
         });
         self.active = self.tabs.len() - 1;
         cx.notify();
     }
+
     fn options(&mut self, id: &'static str, cx: &mut Context<Self>) {
         self.menu = if self.menu == id { "" } else { id };
         self.notice.clear();
@@ -401,9 +571,40 @@ impl Console {
                 });
             })
             .detach()
+        } else if self.menu == "new" && arke_native::enabled("remote", true) {
+            cx.spawn(async move |me, cx| {
+                let hosts = cx
+                    .background_executor()
+                    .spawn(async { arke_native::ssh_config::hosts() })
+                    .await;
+                let _ = me.update(cx, |s, cx| {
+                    s.ssh_hosts = hosts;
+                    cx.notify()
+                });
+            })
+            .detach()
         }
         cx.notify()
     }
+
+    fn open_ssh_host(&mut self, url_text: String, cx: &mut Context<Self>) {
+        self.menu = "";
+        let path = PathBuf::from(url_text);
+        let owner = self.owner.clone();
+        let main = self.main;
+        cx.defer(move |cx| {
+            let _ = main.update(cx, |_, w, cx| {
+                let _ = owner.update(cx, |s, cx| {
+                    s.active_view()
+                        .clone()
+                        .update(cx, |v, cx| v.navigate(path, arke_core::NavKind::New, cx));
+                    s.active_view().read(cx).focus_handle(cx).focus(w, cx);
+                    cx.notify();
+                });
+            });
+        });
+    }
+
     fn host(&mut self, action: &'static str, cx: &mut Context<Self>) {
         self.menu = "";
         let owner = self.owner.clone();
@@ -422,12 +623,33 @@ impl Console {
             });
         });
     }
+
+    fn point_to_cell(&self, pos: Point<Pixels>) -> Option<CellPos> {
+        let bounds = self.body_bounds.get();
+        let (cell_w, line_h) = self.cell_metrics.get();
+        if cell_w <= 0. || line_h <= 0. {
+            return None;
+        }
+        let local_x = (f32::from(pos.x - bounds.left())).max(0.);
+        let local_y = (f32::from(pos.y - bounds.top())).max(0.);
+        let t = self.tabs.get(self.active)?;
+        let (rows, cols) = t.parser.screen().size();
+        let row = ((local_y / line_h).floor() as usize).min(usize::from(rows).saturating_sub(1));
+        let col = ((local_x / cell_w).floor() as usize).min(usize::from(cols).saturating_sub(1));
+        Some((row, col))
+    }
+
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let k = &event.keystroke;
         let m = k.modifiers;
         cx.stop_propagation();
         if k.key == "f12" && m.alt {
             self.host("hide", cx);
+            return;
+        }
+        if k.key == "escape" && self.paste_pending.is_some() {
+            self.paste_pending = None;
+            cx.notify();
             return;
         }
         if k.key == "escape" && !self.menu.is_empty() {
@@ -447,9 +669,13 @@ impl Console {
             self.paste(cx);
             return;
         }
+        if !self.ime_text.is_empty() {
+            return;
+        }
         if let Some(t) = self.tabs.get_mut(self.active)
             && let Some(text) = encode(k, t.parser.screen().application_cursor())
         {
+            t.selection = None;
             t.pending = None;
             if !t.send(text.into_bytes()) {
                 self.notice = l("busy")
@@ -457,32 +683,207 @@ impl Console {
             cx.notify();
         }
     }
+
     fn copy(&self, cx: &mut App) {
         if let Some(t) = self.tabs.get(self.active) {
-            cx.write_to_clipboard(ClipboardItem::new_string(t.parser.screen().contents()));
+            let text = if let Some((a, b)) = t.selection {
+                let picked = extract_selection(t.parser.screen(), a, b);
+                if picked.is_empty() {
+                    t.parser.screen().contents()
+                } else {
+                    picked
+                }
+            } else {
+                t.parser.screen().contents()
+            };
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
+
     fn paste(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
+        if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+            match classify_paste(&text) {
+                PasteKind::Direct => {
+                    if let Some(t) = self.tabs.get_mut(self.active)
+                        && !t.send(text.into_bytes())
+                    {
+                        self.notice = l("busy");
+                    }
+                    self.paste_pending = None;
+                }
+                PasteKind::ConfirmMultiline => {
+                    self.notice.clear();
+                    self.paste_pending = Some(text);
+                }
+                PasteKind::Reject => {
+                    self.notice = l("unsafe");
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    fn confirm_paste(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.paste_pending.take()
             && let Some(t) = self.tabs.get_mut(self.active)
         {
-            if !safe_paste(&text) {
-                self.notice = l("unsafe");
-            } else if !t.send(text.into_bytes()) {
-                self.notice = l("busy")
+            let payload = if t.parser.screen().bracketed_paste() {
+                format!("\x1b[200~{text}\x1b[201~").into_bytes()
+            } else {
+                text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+            };
+            if !t.send(payload) {
+                self.notice = l("busy");
             }
-            cx.notify()
         }
+        self.focus.focus(w, cx);
+        cx.notify();
     }
 }
-fn safe_paste(text: &str) -> bool {
-    !text.is_empty() && text.len() <= 16384 && !text.chars().any(char::is_control)
+
+impl EntityInputHandler for Console {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        actual_range: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let len = self.ime_text.encode_utf16().count();
+        let start = range_utf16.start.min(len);
+        let end = range_utf16.end.min(len);
+        actual_range.replace(start..end);
+        let s: String = self
+            .ime_text
+            .encode_utf16()
+            .skip(start)
+            .take(end - start)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|u| char::from_u32(u32::from(u)).unwrap_or('\u{FFFD}'))
+            .collect();
+        Some(s)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let len = self.ime_text.encode_utf16().count();
+        Some(UTF16Selection {
+            range: len..len,
+            reversed: false,
+        })
+    }
+
+    fn set_selected_text_range(&mut self, _: Range<usize>, _: &mut Window, _: &mut Context<Self>) {}
+
+    fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        Some(self.ime_text.encode_utf16().count())
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.ime_marked.clone()
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.ime_marked = None;
+        self.ime_text.clear();
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        new_text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_marked = None;
+        self.ime_text.clear();
+        if !new_text.is_empty()
+            && let Some(t) = self.tabs.get_mut(self.active)
+        {
+            t.selection = None;
+            t.pending = None;
+            let _ = t.send(new_text.as_bytes().to_vec());
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        new_text: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_text = new_text.to_owned();
+        let len = self.ime_text.encode_utf16().count();
+        self.ime_marked = (len > 0).then_some(0..len);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let (cell_w, line_h) = self.cell_metrics.get();
+        let (row, col) = self
+            .tabs
+            .get(self.active)
+            .map(|t| t.parser.screen().cursor_position())
+            .unwrap_or((0, 0));
+        let left = bounds.left() + px(f32::from(col) * cell_w);
+        let top = bounds.top() + px(f32::from(row) * line_h);
+        Some(Bounds::from_corners(
+            point(left, top),
+            point(left + px(cell_w), top + px(line_h)),
+        ))
+    }
+
+    fn selection_bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Bounds<Pixels>> {
+        self.bounds_for_range(range_utf16, bounds, window, cx)
+            .into_iter()
+            .collect()
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(0)
+    }
 }
+
 fn encode(k: &gpui::Keystroke, app: bool) -> Option<String> {
     let m = k.modifiers;
     let key = k.key.as_str();
+    if m.control && key == "backspace" {
+        return Some("\x17".to_owned());
+    }
     if m.control && key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic() {
         return Some(char::from(key.as_bytes()[0] & 31).to_string());
+    }
+    if m.alt && key == "left" {
+        return Some("\x1bb".to_owned());
+    }
+    if m.alt && key == "right" {
+        return Some("\x1bf".to_owned());
     }
     let s = match key {
         "enter" => "\r",
@@ -500,6 +901,13 @@ fn encode(k: &gpui::Keystroke, app: bool) -> Option<String> {
                 "home" => "H",
                 _ => "F",
             };
+            let mod_code = 1
+                + u8::from(m.shift)
+                + (u8::from(m.alt) * 2)
+                + (u8::from(m.control) * 4);
+            if mod_code > 1 {
+                return Some(format!("\x1b[1;{mod_code}{b}"));
+            }
             return Some(format!("\x1b{}{b}", if app { "O" } else { "[" }));
         }
         "delete" => "\x1b[3~",
@@ -537,6 +945,7 @@ fn encode(k: &gpui::Keystroke, app: bool) -> Option<String> {
         s.to_owned()
     })
 }
+
 fn ink(c: vt100::Color) -> Option<gpui::Hsla> {
     let n = match c {
         vt100::Color::Default => return None,
@@ -565,9 +974,17 @@ fn ink(c: vt100::Color) -> Option<gpui::Hsla> {
     };
     Some(gpui::rgb(n).into())
 }
-fn rows(s: &vt100::Screen, height: gpui::Pixels) -> impl IntoIterator<Item = AnyElement> {
+
+fn rows(
+    s: &vt100::Screen,
+    height: gpui::Pixels,
+    sel: Option<(CellPos, CellPos)>,
+    ime: &str,
+) -> impl IntoIterator<Item = AnyElement> {
     let (r, c) = s.size();
     let cursor = s.cursor_position();
+    let sel_bg: gpui::Hsla = theme::signal().opacity(0.26).into();
+    let ime_owned = ime.to_owned();
     (0..r).map(move |row| {
         let mut line = String::new();
         let mut spans = Vec::new();
@@ -579,18 +996,38 @@ fn rows(s: &vt100::Screen, height: gpui::Pixels) -> impl IntoIterator<Item = Any
                 continue;
             }
             let begin = line.len();
+            let caret = (row, col) == cursor && !s.hide_cursor() && s.scrollback() == 0;
+            if caret && !ime_owned.is_empty() {
+                line.push_str(&ime_owned);
+                spans.push((
+                    begin..line.len(),
+                    HighlightStyle {
+                        color: Some(theme::text().into()),
+                        background_color: Some(theme::wash().into()),
+                        underline: Some(gpui::UnderlineStyle {
+                            thickness: px(1.),
+                            color: Some(theme::signal().into()),
+                            wavy: false,
+                        }),
+                        ..Default::default()
+                    },
+                ));
+                continue;
+            }
             if cell.has_contents() {
                 line.push_str(cell.contents())
             } else {
                 line.push(' ')
             }
-            let caret = (row, col) == cursor && !s.hide_cursor() && s.scrollback() == 0;
             let (mut fg, mut bg) = (ink(cell.fgcolor()), ink(cell.bgcolor()));
             if cell.inverse() {
                 (fg, bg) = (
                     Some(bg.unwrap_or(theme::paper().into())),
                     Some(fg.unwrap_or(theme::text().into())),
                 )
+            }
+            if in_selection(sel, usize::from(row), usize::from(col)) {
+                bg = Some(sel_bg);
             }
             if caret {
                 fg = Some(theme::on_signal().into());
@@ -617,6 +1054,7 @@ fn rows(s: &vt100::Screen, height: gpui::Pixels) -> impl IntoIterator<Item = Any
             .into_any_element()
     })
 }
+
 impl Console {
     fn menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.menu.is_empty() {
@@ -642,7 +1080,15 @@ impl Console {
                     item!("ssh", "SSH", |s, _, w, cx| {
                         s.start("SSH", cx);
                         s.focus.focus(w, cx)
-                    })
+                    });
+                    for (i, host) in self.ssh_hosts.iter().enumerate() {
+                        if let Some(url) = host.sftp_url() {
+                            let label = format!("SSH: {}", host.alias);
+                            item!(("ssh-host", i), label, move |s, _, _, cx| {
+                                s.open_ssh_host(url.clone(), cx)
+                            });
+                        }
+                    }
                 }
                 if arke_native::enabled("serial", false) {
                     item!("serial", l("serial"), |s, _, _, cx| s.options("serial", cx))
@@ -723,7 +1169,8 @@ impl Console {
                             s.layout.follow = i as u8;
                             let _ = s.layout.save();
                             for t in &mut s.tabs {
-                                t.pending = None
+                                t.pending = None;
+                                t._follow = None;
                             }
                             cx.notify();
                         }),
@@ -732,18 +1179,6 @@ impl Console {
                 for (id, delta) in [("A−", -1), ("A+", 1)] {
                     item!(id, id, move |s, _, _, cx| {
                         s.layout.font = (s.layout.font + delta).clamp(10, 26);
-                        let _ = s.layout.save();
-                        cx.notify()
-                    });
-                }
-                for (id, d) in [("−", -50), ("+", 50)] {
-                    item!(id, id, move |s, _, _, cx| {
-                        if s.layout.mode == "right" {
-                            s.layout.right = (s.layout.right + d).clamp(300, 1900);
-                            s.host("right", cx)
-                        } else {
-                            s.layout.bottom = (s.layout.bottom + d).clamp(180, 1600);
-                        }
                         let _ = s.layout.save();
                         cx.notify()
                     });
@@ -768,10 +1203,11 @@ impl Console {
                 .into_any_element(),
         )
     }
+
     fn insert(&mut self, text: &str, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(t) = self.tabs.get_mut(self.active)
             && t.shell == "SSH"
-            && safe_paste(text)
+            && classify_paste(text) == PasteKind::Direct
         {
             t.send(text.as_bytes().to_vec());
         }
@@ -780,6 +1216,7 @@ impl Console {
         cx.notify();
     }
 }
+
 impl Render for Console {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut bar = div()
@@ -814,12 +1251,24 @@ impl Render for Console {
                     s.active = i;
                     s.notice.clear();
                     s.menu = "";
+                    s.sync_pty_size();
                     s.focus.focus(w, cx);
                     cx.notify()
                 }),
             ));
         }
         bar = bar.child(tabs);
+        if self.tabs.get(self.active).is_some_and(|t| t.done) {
+            bar = bar.child(button(
+                "reconnect",
+                "↻",
+                false,
+                cx.listener(|s, _, w, cx| {
+                    s.reconnect_active(cx);
+                    s.focus.focus(w, cx);
+                }),
+            ));
+        }
         if self.tabs.get(self.active).is_some_and(|t| t.shell == "SSH") {
             bar = bar.child(icon(
                 "tasks",
@@ -854,24 +1303,95 @@ impl Render for Console {
                 cx.listener(|s, _, _, cx| s.options("close", cx)),
             ));
         let menu = self.menu(cx);
+        let paste_bar = self.paste_pending.as_ref().map(|text| {
+            let line_count = text.lines().count().max(1);
+            let first = text
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(48)
+                .collect::<String>();
+            div()
+                .flex()
+                .items_center()
+                .gap(theme::s_8())
+                .px(theme::s_8())
+                .py(theme::s_4())
+                .bg(theme::wash())
+                .border_b_1()
+                .border_color(theme::line())
+                .child(theme::type_caption(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("{line_count} {} · {first}", l("paste_lines"))),
+                ))
+                .child(button(
+                    "paste-confirm",
+                    l("paste"),
+                    true,
+                    cx.listener(|s, _, w, cx| s.confirm_paste(w, cx)),
+                ))
+                .child(button(
+                    "paste-cancel",
+                    l("cancel"),
+                    false,
+                    cx.listener(|s, _, w, cx| {
+                        s.paste_pending = None;
+                        s.focus.focus(w, cx);
+                        cx.notify();
+                    }),
+                ))
+        });
+
         let fs = theme::scaled_px(self.layout.font as f32);
         let line = fs * 1.4;
+        let sample = gpui::TextRun {
+            len: 10,
+            font: gpui::font(theme::mono_font()),
+            color: theme::text().into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = w.text_system().shape_line("MMMMMMMMMM".into(), fs, &[sample], None);
+        let cell_w = (f32::from(shaped.width) / 10.).max(f32::from(fs) * 0.52);
+        let line_h = f32::from(line);
+        self.cell_metrics.set((cell_w, line_h));
+
         let area = self.area.clone();
+        let body_bounds = self.body_bounds.clone();
+        let entity = cx.entity().clone();
+        let focus_handle = self.focus.clone();
+        let weak_resize = cx.weak_entity();
         let measure = gpui::canvas(
             move |b, _, _| {
-                area.set((
-                    (f32::from(b.size.width) / f32::from(fs * 0.56))
-                        .floor()
-                        .clamp(8., 320.) as u16,
-                    (f32::from(b.size.height) / f32::from(line))
-                        .floor()
-                        .clamp(2., 100.) as u16,
-                ));
+                body_bounds.set(b);
+                let new_cols = (f32::from(b.size.width) / cell_w).floor().clamp(8., 320.) as u16;
+                let new_rows = (f32::from(b.size.height) / line_h).floor().clamp(2., 100.) as u16;
+                let prev = area.get();
+                area.set((new_cols, new_rows));
+                (prev != (new_cols, new_rows), b)
             },
-            |_, _, _, _| {},
+            move |_, (resized, b), w, cx| {
+                w.handle_input(
+                    &focus_handle,
+                    ElementInputHandler::new(b, entity.clone()),
+                    cx,
+                );
+                if resized {
+                    let weak = weak_resize.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |s, _| s.sync_pty_size());
+                    });
+                }
+            },
         )
         .absolute()
         .size_full();
+
         let mut body = div()
             .relative()
             .flex()
@@ -883,10 +1403,38 @@ impl Render for Console {
             .text_size(fs)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|s, _, w, cx| {
+                cx.listener(|s, e: &MouseDownEvent, w, cx| {
                     s.menu = "";
                     s.focus.focus(w, cx);
+                    if let Some(pos) = s.point_to_cell(e.position)
+                        && let Some(t) = s.tabs.get_mut(s.active)
+                    {
+                        t.selection = Some((pos, pos));
+                        s.selecting = true;
+                    }
                     cx.notify()
+                }),
+            )
+            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+                if !s.selecting {
+                    return;
+                }
+                if e.pressed_button != Some(MouseButton::Left) {
+                    s.selecting = false;
+                    return;
+                }
+                if let Some(pos) = s.point_to_cell(e.position)
+                    && let Some(t) = s.tabs.get_mut(s.active)
+                    && let Some((anchor, _)) = t.selection
+                {
+                    t.selection = Some((anchor, pos));
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|s, _: &MouseUpEvent, _, _| {
+                    s.selecting = false;
                 }),
             )
             .on_scroll(cx.listener(|s, e: &ScrollEvent, _, cx| {
@@ -900,9 +1448,10 @@ impl Render for Console {
                 }
             }))
             .child(measure);
+
         let mut status = self.notice.clone();
         if let Some(t) = self.tabs.get(self.active) {
-            body = body.children(rows(t.parser.screen(), line));
+            body = body.children(rows(t.parser.screen(), line, t.selection, &self.ime_text));
             if status.is_empty() {
                 status = if t.shell == "SSH" {
                     format!("{}  ·  {}", t.name, l("ssh_tip"))
@@ -913,7 +1462,7 @@ impl Render for Console {
         } else {
             body = body.child(l("new"))
         }
-        let _ = w;
+
         div()
             .id("native-terminal")
             .track_focus(&self.focus)
@@ -926,6 +1475,7 @@ impl Render for Console {
             .text_color(theme::text())
             .child(bar)
             .children(menu)
+            .children(paste_bar)
             .child(
                 div()
                     .flex()
@@ -946,15 +1496,16 @@ impl Render for Console {
             ))
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn safety() {
-        for s in ["\x1b[200~", "ls\npwd", "\t", "\r"] {
-            assert!(!safe_paste(s))
-        }
-        assert!(safe_paste("dir a"));
+        assert_eq!(classify_paste("\x1b[200~"), PasteKind::Reject);
+        assert_eq!(classify_paste("ls\npwd"), PasteKind::ConfirmMultiline);
+        assert_eq!(classify_paste("a\tb"), PasteKind::ConfirmMultiline);
+        assert_eq!(classify_paste("dir a"), PasteKind::Direct);
         assert!(valid_hint(r"C:\a"));
         for s in [r"\\server\a", r"Z:\file:ads", "x", "C:\\..\r"] {
             assert!(!valid_hint(s))
@@ -965,6 +1516,9 @@ mod tests {
         for (k, v) in [
             ("up", "\x1b[A"),
             ("ctrl-c", "\x03"),
+            ("ctrl-left", "\x1b[1;5D"),
+            ("shift-right", "\x1b[1;2C"),
+            ("ctrl-backspace", "\x17"),
             ("tab", "\t"),
             ("enter", "\r"),
             ("f12", "\x1b[24~"),

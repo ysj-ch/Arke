@@ -344,6 +344,11 @@ impl Explorer {
                     None,
                     MenuCommand::Panel("terminal"),
                 ),
+                item(
+                    t!("dock.sync").into_owned(),
+                    None,
+                    MenuCommand::Panel("sync"),
+                ),
             ];
             if matches!(targets.as_slice(), [(_, false)]) {
                 actions.push(item(

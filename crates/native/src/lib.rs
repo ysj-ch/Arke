@@ -76,21 +76,29 @@ pub fn allowed(cfg: &str, key: &str, external: bool) -> bool {
         && KEYS.contains(&key)
         && get(cfg, "tools").split(',').any(|k| k == key)
 }
+fn component_present(name: &str, expected: &[u8]) -> bool {
+    use std::sync::OnceLock;
+    static REMOTE_OK: OnceLock<bool> = OnceLock::new();
+    static SERIAL_OK: OnceLock<bool> = OnceLock::new();
+    let check = || fs::read(base().join(name)).ok().as_deref() == Some(expected);
+    match name {
+        "Remote/native.json" => *REMOTE_OK.get_or_init(check),
+        "Serial/native.json" => *SERIAL_OK.get_or_init(check),
+        _ => check(),
+    }
+}
 pub fn enabled(key: &str, external: bool) -> bool {
-    let root = base();
     #[cfg(windows)]
-    if key == "serial"
-        && fs::read(root.join("Serial/native.json")).ok().as_deref()
-            != Some(install::SERIAL.as_bytes())
-    {
+    if key == "serial" && !component_present("Serial/native.json", install::SERIAL.as_bytes()) {
         return false;
     }
-    if key == "remote"
-        && fs::read(root.join("Remote/native.json")).ok().as_deref() != Some(REMOTE.as_bytes())
-    {
+    if key == "remote" && !component_present("Remote/native.json", REMOTE.as_bytes()) {
         return false;
     }
-    let cfg = fs::read_to_string(root.join("network.ini")).unwrap_or_default();
+    if let Some(policy) = arke_core::network_policy::active() {
+        return KEYS.contains(&key) && policy.tool_enabled(key, external);
+    }
+    let cfg = fs::read_to_string(base().join("network.ini")).unwrap_or_default();
     allowed(&cfg, key, external)
 }
 pub const REMOTE: &str = include_str!("../resources/remote.json");
@@ -184,4 +192,5 @@ pub mod everything;
 pub mod history;
 #[cfg(windows)]
 pub mod install;
+pub mod ssh_config;
 pub mod tools;

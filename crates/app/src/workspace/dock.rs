@@ -3,23 +3,31 @@
 use super::{Workspace, sidebar::SidebarAction};
 use crate::{explorer::Explorer, native_ui::l, theme};
 use arke_core::remote::{RemoteUrl, Scheme};
+use crate::splitter::{DragEnd, Splitter};
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, Focusable, TitlebarOptions, Window, WindowBounds,
-    WindowHandle, WindowOptions, div, prelude::*, px, size,
+    AnyElement, App, Bounds, Context, CursorStyle, Entity, Focusable, MouseDownEvent,
+    MouseMoveEvent, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, div,
+    prelude::*, px, size,
 };
 use std::path::PathBuf;
 mod console;
 use console::Console;
 mod actions;
+mod sync;
+const DEFAULT_BOTTOM: i32 = 326;
+const DEFAULT_RIGHT: i32 = 526;
 #[derive(Default)]
 pub(super) struct Dock {
     console: Option<Entity<Console>>,
     float: Option<WindowHandle<Console>>,
     shown: bool,
-    mode: String,
-    extent: i32,
+    pub(super) mode: String,
+    bottom: i32,
+    right: i32,
     cwd: Option<PathBuf>,
+    context_pending: std::cell::Cell<bool>,
     pub(super) view: Option<Entity<actions::Sheet>>,
+    pub(super) sync: Option<Entity<sync::SyncPanel>>,
     origin: Option<gpui::EntityId>,
 }
 impl Workspace {
@@ -75,7 +83,10 @@ impl Workspace {
             let owner = cx.weak_entity();
             let hub = self.services.remotes.clone();
             let c = cx.new(|cx| Console::new(owner, w.window_handle(), hub, dir.clone(), cx));
-            self.dock.mode = c.read(cx).layout.mode.clone();
+            let layout = c.read(cx).layout.clone();
+            self.dock.mode = layout.mode;
+            self.dock.bottom = layout.bottom;
+            self.dock.right = layout.right;
             self.dock.console = Some(c)
         }
         let c = self.dock.console.clone().unwrap();
@@ -171,8 +182,17 @@ impl Workspace {
         }
         if let Some(c) = self.dock.console.as_ref() {
             let mode = self.dock.mode.clone();
+            if self.dock.bottom == 0 {
+                self.dock.bottom = c.read(cx).layout.bottom;
+            }
+            if self.dock.right == 0 {
+                self.dock.right = c.read(cx).layout.right;
+            }
+            let bottom = self.dock.bottom;
+            let right = self.dock.right;
             c.update(cx, |c, cx| {
-                self.dock.extent = c.layout.right;
+                c.layout.bottom = bottom;
+                c.layout.right = right;
                 c.layout.mode.clone_from(&mode);
                 if !cfg!(test) {
                     let _ = c.layout.save();
@@ -184,6 +204,92 @@ impl Workspace {
             });
         }
         cx.notify()
+    }
+    pub(super) fn set_dock_size(&mut self, mode: &str, value: i32, save: bool, cx: &mut Context<Self>) {
+        if mode == "right" {
+            self.dock.right = value.clamp(300, 1900);
+        } else {
+            self.dock.bottom = value.clamp(180, 1600);
+        }
+        if let Some(c) = self.dock.console.as_ref() {
+            let bottom = self.dock.bottom;
+            let right = self.dock.right;
+            c.update(cx, |c, _| {
+                c.layout.bottom = bottom;
+                c.layout.right = right;
+                if save && !cfg!(test) {
+                    let _ = c.layout.save();
+                }
+            });
+        }
+        cx.notify();
+    }
+    fn drag_dock_edge(&mut self, pos: gpui::Point<gpui::Pixels>, w: &Window, cx: &mut Context<Self>) {
+        if !self.dividers.dock {
+            return;
+        }
+        let (start, from) = self.dividers.dock_from;
+        if self.dock.mode == "right" {
+            let available = f32::from((self.last_viewport_width - theme::sidebar_width()).max(px(0.)));
+            let max_w = (available * 0.72).max(300.) as i32;
+            let delta = (start - f32::from(pos.x)).round() as i32;
+            self.dock.right = (from + delta).clamp(300, max_w.min(1900));
+        } else {
+            let max_h = (f32::from(w.viewport_size().height) * 0.75).max(180.) as i32;
+            let delta = (start - f32::from(pos.y)).round() as i32;
+            self.dock.bottom = (from + delta).clamp(180, max_h.min(1600));
+        }
+        if let Some(c) = self.dock.console.as_ref() {
+            let bottom = self.dock.bottom;
+            let right = self.dock.right;
+            c.update(cx, |c, cx| {
+                c.layout.bottom = bottom;
+                c.layout.right = right;
+                c.sync_pty_size();
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+    fn finish_dock_drag(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.dividers.dock) {
+            return;
+        }
+        if let Some(c) = self.dock.console.as_ref() {
+            let bottom = self.dock.bottom;
+            let right = self.dock.right;
+            c.update(cx, |c, _| {
+                c.layout.bottom = bottom;
+                c.layout.right = right;
+                c.sync_pty_size();
+                if !cfg!(test) {
+                    let _ = c.layout.save();
+                }
+            });
+        }
+        cx.notify();
+    }
+    /// Defers `panel_context` out of `render()` only when the active folder/view/page changed.
+    pub(super) fn schedule_panel_context(&self, cx: &mut Context<Self>) {
+        if self.dock.context_pending.get() || (self.dock.console.is_none() && self.dock.view.is_none()) {
+            return;
+        }
+        let view = self.active_view();
+        let dir = view.read(cx).current_path().map(std::path::Path::to_owned);
+        let sheet_stale = self.dock.view.is_some()
+            && (self.dock.origin != Some(view.entity_id())
+                || self.page_shown()
+                || self.dock.cwd != dir);
+        if self.dock.cwd != dir || sheet_stale {
+            self.dock.context_pending.set(true);
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |ws, cx| {
+                    ws.dock.context_pending.set(false);
+                    ws.panel_context(cx);
+                });
+            });
+        }
     }
     pub(super) fn panel_context(&mut self, cx: &mut Context<Self>) {
         let dir = self
@@ -214,7 +320,12 @@ impl Workspace {
             return px(0.);
         }
         let available = (self.last_viewport_width - theme::sidebar_width()).max(px(0.));
-        px(self.dock.extent.max(300) as f32).min(available * 0.65)
+        let raw = if self.dock.right > 0 {
+            self.dock.right
+        } else {
+            DEFAULT_RIGHT
+        };
+        px(raw.max(300) as f32).min((available * 0.72).max(px(300.)))
     }
     pub(super) fn panel_wrap(
         &self,
@@ -222,6 +333,38 @@ impl Workspace {
         w: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let content = if let Some(sync_panel) = self.dock.sync.clone().filter(|_| !self.page_shown())
+        {
+            let h = px(290.).min((w.viewport_size().height * 0.45).max(px(180.)));
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(content),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .h(h)
+                        .w_full()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(sync_panel),
+                )
+                .into_any_element()
+        } else {
+            content
+        };
         let Some(c) = self
             .dock
             .console
@@ -231,16 +374,67 @@ impl Workspace {
             return content;
         };
         let side = self.dock.mode == "right";
-        let pref = &c.read(cx).layout;
-        let height = px(pref.bottom as f32).min(w.viewport_size().height * 0.68);
+        let raw_bottom = if self.dock.bottom > 0 {
+            self.dock.bottom
+        } else {
+            c.read(cx).layout.bottom
+        };
+        let height = px(raw_bottom.max(180) as f32)
+            .min((w.viewport_size().height * 0.75).max(px(180.)));
+        let (hit, line, cursor, reset_val) = if side {
+            (
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(-4.))
+                    .w(px(8.)),
+                div().h_full().w(px(2.)).mx_auto(),
+                CursorStyle::ResizeColumn,
+                DEFAULT_RIGHT,
+            )
+        } else {
+            (
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(-4.))
+                    .h(px(8.)),
+                div().w_full().h(px(2.)).my_auto(),
+                CursorStyle::ResizeRow,
+                DEFAULT_BOTTOM,
+            )
+        };
+        let handle = Splitter::new("dock-edge", cursor)
+            .dragging(self.dividers.dock)
+            .on_start(cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                this.dividers.dock = true;
+                this.dividers.dock_from = if side {
+                    (f32::from(e.position.x), this.dock.right.max(DEFAULT_RIGHT.min(300)))
+                } else {
+                    (f32::from(e.position.y), this.dock.bottom.max(180))
+                };
+                cx.notify();
+            }))
+            .on_double_click(cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                let mode = if side { "right" } else { "bottom" };
+                this.set_dock_size(mode, reset_val, true, cx);
+            }))
+            .on_drag(cx.listener(|this, e: &MouseMoveEvent, w, cx| {
+                this.drag_dock_edge(e.position, w, cx);
+            }))
+            .on_end(cx.listener(|this, _: &DragEnd, _, cx| this.finish_dock_drag(cx)))
+            .render(hit, line);
         let mut pane = div()
+            .relative()
             .flex_none()
             .min_w_0()
             .min_h_0()
-            .overflow_hidden()
             .bg(theme::paper())
             .border_color(theme::line())
-            .child(c);
+            .child(div().size_full().overflow_hidden().child(c))
+            .child(handle);
         pane = if side {
             pane.border_l_1().h_full().w(self.panel_width())
         } else {

@@ -35,6 +35,22 @@ pub fn remote_path(p: &str) -> Result<String> {
     );
     Ok(format!("cd -- '{}'", p.replace('\'', r"'\''")))
 }
+/// Reparse point, offline, recall-on-open, or recall-on-data-access file attributes.
+#[cfg(windows)]
+pub const UNSAFE_ATTRS: u32 = 0x400 | 0x1000 | 0x40000 | 0x400000;
+/// Single-level safety check for an already-rooted child path without re-walking ancestors.
+pub fn safe_entry(p: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        std::fs::symlink_metadata(p)
+            .is_ok_and(|m| m.file_attributes() & UNSAFE_ATTRS == 0)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink())
+    }
+}
 pub fn safe_local(dir: &Path) -> Result<()> {
     #[cfg(windows)]
     {
@@ -131,12 +147,21 @@ fn local_inner(
     if wsl.is_none() {
         safe_local(dir)?;
     }
-    let exe = system_exe(match kind {
-        "CMD" => "cmd.exe",
-        "WSL" => "wsl.exe",
-        "PowerShell" => r"WindowsPowerShell\v1.0\powershell.exe",
-        _ => anyhow::bail!("未知终端"),
-    });
+    let exe = if kind == "PowerShell" {
+        let pwsh = PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default())
+            .join(r"PowerShell\7\pwsh.exe");
+        if pwsh.is_file() && safe_local(&pwsh).is_ok() {
+            pwsh
+        } else {
+            system_exe(r"WindowsPowerShell\v1.0\powershell.exe")
+        }
+    } else {
+        system_exe(match kind {
+            "CMD" => "cmd.exe",
+            "WSL" => "wsl.exe",
+            _ => anyhow::bail!("未知终端"),
+        })
+    };
     ensure!(exe.is_file(), "未安装该终端");
     let mut cmd = CommandBuilder::new(&exe);
     if wsl.is_none() {

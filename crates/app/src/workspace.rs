@@ -364,6 +364,10 @@ pub(crate) struct Dividers {
     sidebar_from: f32,
     /// Dragging the divider between the panes.
     panes: bool,
+    /// Dragging the edge of the docked terminal panel.
+    dock: bool,
+    /// Pointer coordinate (x for right dock, y for bottom dock) and size when drag started.
+    dock_from: (f32, i32),
 }
 
 /// The Ctrl+T palette over the window: the one open (and the window's subscription to it), and

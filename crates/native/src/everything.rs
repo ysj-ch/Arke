@@ -90,13 +90,16 @@ pub fn find(root: &Path, q: &str) -> Result<Vec<PathBuf>> {
         let target = FindWindowW(client.as_ptr(), null());
         ensure!(!target.is_null(), "Everything unavailable");
         let module = GetModuleHandleW(null());
-        let def = WNDCLASSW {
-            hInstance: module,
-            lpszClassName: class.as_ptr(),
-            lpfnWndProc: Some(proc),
-            ..Default::default()
-        };
-        RegisterClassW(&def);
+        static REGISTER: std::sync::Once = std::sync::Once::new();
+        REGISTER.call_once(|| {
+            let def = WNDCLASSW {
+                hInstance: module,
+                lpszClassName: class.as_ptr(),
+                lpfnWndProc: Some(proc),
+                ..Default::default()
+            };
+            RegisterClassW(&def);
+        });
         let win = CreateWindowExW(
             0,
             class.as_ptr(),

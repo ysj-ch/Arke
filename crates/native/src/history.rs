@@ -1,7 +1,8 @@
 //! Opt-in history. No terminal input or output is recorded.
 use anyhow::{Result, ensure};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::{fs, io::Read, path::Path, sync::Mutex};
+use std::{fs, io::Read, path::Path};
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Record {
     pub dir: String,
@@ -142,7 +143,7 @@ fn read(root: &Path) -> Result<Vec<Record>> {
     Ok(vec![])
 }
 pub fn change(dir: &Path, cmd: &str, action: &str) -> Result<Vec<Record>> {
-    let _lock = GATE.lock().map_err(|_| anyhow::anyhow!("history locked"))?;
+    let _lock = GATE.lock();
     let root = crate::state();
     let dir = dir.to_string_lossy().to_string();
     let mut items = read(&root)?;

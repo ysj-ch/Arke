@@ -98,45 +98,143 @@ pub fn preview(p: &Path) -> Result<String> {
     }
     Ok(lines.join("\n"))
 }
-fn summary(root: &Path, p: &Path) -> bool {
-    p == root
-        || !matches!(
-            p.file_name().and_then(|s| s.to_str()),
-            Some(
-                ".git"
-                    | ".env"
-                    | ".ssh"
-                    | ".svn"
-                    | ".aws"
-                    | "System Volume Information"
-                    | "$RECYCLE.BIN"
-            )
-        ) && safe_local(p).is_ok()
+const MAX_WALK: usize = 100_000;
+fn summary(root: &Path, entry: &walkdir::DirEntry) -> bool {
+    let p = entry.path();
+    if p == root {
+        return true;
+    }
+    if matches!(
+        p.file_name().and_then(|s| s.to_str()),
+        Some(
+            ".git"
+                | ".env"
+                | ".ssh"
+                | ".svn"
+                | ".aws"
+                | "System Volume Information"
+                | "$RECYCLE.BIN"
+        )
+    ) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        entry
+            .metadata()
+            .is_ok_and(|m| m.file_attributes() & crate::term::UNSAFE_ATTRS == 0)
+    }
+    #[cfg(not(windows))]
+    {
+        !entry.path_is_symlink()
+    }
 }
-fn walk(root: &Path) -> impl Iterator<Item = walkdir::DirEntry> + '_ {
-    walkdir::WalkDir::new(root)
+fn walk_files(root: &Path, stop: &AtomicBool) -> Result<(Vec<walkdir::DirEntry>, bool)> {
+    safe_local(root)?;
+    let mut files = Vec::new();
+    let mut truncated = false;
+    for entry in walkdir::WalkDir::new(root)
         .follow_links(false)
         .max_depth(80)
         .into_iter()
-        .filter_entry(move |e| summary(root, e.path()))
-        .take(100000)
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_file())
+        .filter_entry(move |e| summary(root, e))
+    {
+        ensure!(!stop.load(Ordering::Relaxed), "cancelled");
+        let Ok(e) = entry else {
+            continue;
+        };
+        if !e.file_type().is_file() {
+            continue;
+        }
+        if files.len() >= MAX_WALK {
+            truncated = true;
+            break;
+        }
+        files.push(e);
+    }
+    Ok((files, truncated))
 }
-pub fn disk(dir: &Path, stop: &AtomicBool) -> Result<String> {
-    safe_local(dir)?;
-    let mut rows = vec![];
+fn find_on_path(exe_name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join(exe_name);
+        if candidate.is_file() && safe_local(&candidate).is_ok() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+/// Structured disk usage result for interactive folder and file inspection.
+#[derive(Clone, Debug)]
+pub struct DiskReport {
+    /// Total file count scanned.
+    pub files: usize,
+    /// Total size in bytes of scanned files.
+    pub total_bytes: u64,
+    /// Whether the scan stopped at `MAX_WALK`.
+    pub truncated: bool,
+    /// Top folders ordered by descending total bytes: `(bytes, path)`.
+    pub folders: Vec<(u64, PathBuf)>,
+    /// Top files ordered by descending size: `(bytes, path)`.
+    pub largest: Vec<(u64, PathBuf)>,
+}
+pub fn disk_report(dir: &Path, stop: &AtomicBool) -> Result<DiskReport> {
+    let (entries, truncated) = walk_files(dir, stop)?;
+    let mut rows = Vec::with_capacity(entries.len().min(4096));
+    let mut folder_totals: std::collections::HashMap<PathBuf, u64> =
+        std::collections::HashMap::new();
     let mut total = 0u64;
-    for e in walk(dir) {
+    for e in entries {
         ensure!(!stop.load(Ordering::Relaxed), "cancelled");
         let size = e.metadata()?.len();
         total = total.saturating_add(size);
-        rows.push((size, e.into_path()))
+        let path = e.into_path();
+        if let Ok(rel) = path.strip_prefix(dir)
+            && let Some(first) = rel.components().next()
+        {
+            let key = if rel.components().count() > 1 {
+                dir.join(first.as_os_str())
+            } else {
+                dir.to_owned()
+            };
+            *folder_totals.entry(key).or_insert(0) =
+                folder_totals.get(&key).copied().unwrap_or(0).saturating_add(size);
+        }
+        rows.push((size, path));
     }
+    let files = rows.len();
     rows.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-    let mut out = format!("{} files  ·  {} B  ·  Top 250\n", rows.len(), total);
-    for (n, p) in rows.into_iter().take(250) {
-        out.push_str(&format!("{n:>14}    {}\n", p.display()))
+    rows.truncate(250);
+    let mut folders: Vec<(u64, PathBuf)> =
+        folder_totals.into_iter().map(|(p, b)| (b, p)).collect();
+    folders.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    folders.truncate(100);
+    Ok(DiskReport {
+        files,
+        total_bytes: total,
+        truncated,
+        folders,
+        largest: rows,
+    })
+}
+pub fn disk(dir: &Path, stop: &AtomicBool) -> Result<String> {
+    let report = disk_report(dir, stop)?;
+    let mut out = format!(
+        "{} files  ·  {} B  ·  Top 250{}\n",
+        report.files,
+        report.total_bytes,
+        if report.truncated {
+            "  (truncated at 100000 files)"
+        } else {
+            ""
+        }
+    );
+    for (n, p) in report.largest {
+        out.push_str(&format!("{n:>14}    {}\n", p.display()));
     }
     Ok(out)
 }
@@ -156,8 +254,9 @@ pub fn sync(
         !Path::new(&a).starts_with(&b) && !Path::new(&b).starts_with(&a),
         "choose separate roots"
     );
+    let (entries, truncated) = walk_files(dir, stop)?;
     let mut lines = vec![];
-    for e in walk(dir) {
+    for e in entries {
         ensure!(!stop.load(Ordering::Relaxed), "cancelled");
         let rel = e.path().strip_prefix(dir)?;
         if approved.is_some_and(|p| !p.contains(rel)) {
@@ -198,17 +297,83 @@ pub fn sync(
         paths.insert(rel.to_owned());
         lines.push(rel.display().to_string())
     }
+    let note = if truncated {
+        "\n(warning: source scan truncated at 100000 files)"
+    } else {
+        ""
+    };
     Ok((
         format!(
-            "{}   →   {}\n{}   {}\n{}",
+            "{}   →   {}\n{}   {}{}\n{}",
             dir.display(),
             to.display(),
             if apply { "Copied" } else { "Missing" },
             lines.len(),
+            note,
             lines.join("\n")
         ),
         paths,
     ))
+}
+/// Scans a local folder into `(relative_slash_path, size, modified)` records safely.
+pub fn scan_local(
+    root: &Path,
+    max_items: usize,
+    stop: &AtomicBool,
+) -> Result<(Vec<(String, u64, Option<std::time::SystemTime>)>, bool)> {
+    let (entries, mut truncated) = walk_files(root, stop)?;
+    let mut out = Vec::with_capacity(entries.len().min(max_items));
+    for e in entries {
+        ensure!(!stop.load(Ordering::Relaxed), "cancelled");
+        if out.len() >= max_items {
+            truncated = true;
+            break;
+        }
+        let Ok(rel) = e.path().strip_prefix(root) else {
+            continue;
+        };
+        let Ok(meta) = e.metadata() else {
+            continue;
+        };
+        let key = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        out.push((key, meta.len(), meta.modified().ok()));
+    }
+    Ok((out, truncated))
+}
+/// Atomically copies `src` to `dst` using a same-directory temp file and `sync_all`.
+pub fn copy_atomic(
+    src: &Path,
+    dst: &Path,
+    stop: &AtomicBool,
+    bytes: &std::sync::atomic::AtomicU64,
+) -> Result<()> {
+    safe_local(src)?;
+    let parent = dst.parent().ok_or_else(|| anyhow::anyhow!("invalid target folder"))?;
+    fs::create_dir_all(parent)?;
+    safe_local(parent)?;
+    let mut input = File::open(src)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    let mut buf = [0u8; 65536];
+    loop {
+        ensure!(!stop.load(Ordering::Relaxed), "cancelled");
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        tmp.write_all(&buf[..n])?;
+        bytes.fetch_add(n as u64, Ordering::Relaxed);
+    }
+    tmp.as_file().sync_all()?;
+    if dst.exists() {
+        tmp.persist(dst)?;
+    } else {
+        tmp.persist_noclobber(dst)?;
+    }
+    Ok(())
 }
 fn run(bin: &Path, args: &[&str], root: &Path, stop: &AtomicBool) -> Result<String> {
     safe_local(root)?;
@@ -273,31 +438,34 @@ pub fn project(dir: &Path, stop: &AtomicBool) -> Result<String> {
     if crate::enabled("projects", true) {
         let root = PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default());
         if git {
-            for bin in [root.join("Git/cmd/git.exe"), root.join("Git/bin/git.exe")] {
-                if bin.is_file() {
-                    for args in [
-                        vec!["status", "--short", "--branch"],
-                        vec!["log", "--oneline", "-25"],
-                        vec!["diff", "--stat", "--no-ext-diff", "--no-textconv"],
-                    ] {
-                        let mut a = vec![
-                            "--no-pager",
-                            "-c",
-                            "core.fsmonitor=false",
-                            "-c",
-                            "core.hooksPath=NUL",
-                        ];
-                        a.extend(args);
-                        lines.push(run(&bin, &a, dir, stop)?)
-                    }
-                    break;
+            let candidates = [
+                find_on_path("git.exe"),
+                Some(root.join("Git/cmd/git.exe")),
+                Some(root.join("Git/bin/git.exe")),
+            ];
+            if let Some(bin) = candidates.into_iter().flatten().find(|p| p.is_file()) {
+                for args in [
+                    vec!["status", "--short", "--branch"],
+                    vec!["log", "--oneline", "-25"],
+                    vec!["diff", "--stat", "--no-ext-diff", "--no-textconv"],
+                ] {
+                    let mut a = vec![
+                        "--no-pager",
+                        "-c",
+                        "core.fsmonitor=false",
+                        "-c",
+                        "core.hooksPath=NUL",
+                    ];
+                    a.extend(args);
+                    lines.push(run(&bin, &a, dir, stop)?);
                 }
             }
         }
         if svn {
-            let bin = root.join("TortoiseSVN/bin/svn.exe");
+            let bin = find_on_path("svn.exe")
+                .unwrap_or_else(|| root.join("TortoiseSVN/bin/svn.exe"));
             if bin.is_file() {
-                lines.push(run(&bin, &["status", "--non-interactive"], dir, stop)?)
+                lines.push(run(&bin, &["status", "--non-interactive"], dir, stop)?);
             }
         }
     }
@@ -310,10 +478,13 @@ pub fn search(dir: &Path, query: &str, stop: &AtomicBool) -> Result<Vec<PathBuf>
     if let Some(q) = q.strip_prefix("rg:").map(str::trim) {
         ensure!(!q.is_empty(), "empty query");
         if crate::enabled("search", true) {
+            let mut paths = Vec::new();
+            if let Some(p) = find_on_path("rg.exe") {
+                paths.push(p);
+            }
             let code = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
                 .join("Programs/Microsoft VS Code");
-            let mut paths =
-                vec![code.join("resources/app/node_modules/@vscode/ripgrep/bin/rg.exe")];
+            paths.push(code.join("resources/app/node_modules/@vscode/ripgrep/bin/rg.exe"));
             if let Ok(entries) = code.read_dir() {
                 for e in entries.flatten().take(100) {
                     paths.push(e.path().join("resources/app/node_modules.asar.unpacked/@vscode/ripgrep-universal/bin/win32-x64/rg.exe"));
@@ -347,7 +518,8 @@ pub fn search(dir: &Path, query: &str, stop: &AtomicBool) -> Result<Vec<PathBuf>
         }
         let mut rows = vec![];
         let q = q.to_lowercase();
-        for e in walk(dir) {
+        let (entries, _) = walk_files(dir, stop)?;
+        for e in entries {
             ensure!(!stop.load(Ordering::Relaxed), "cancelled");
             if e.metadata().is_ok_and(|m| m.len() <= 2097152)
                 && fs::read_to_string(e.path()).is_ok_and(|s| s.to_lowercase().contains(&q))
@@ -366,11 +538,13 @@ pub fn search(dir: &Path, query: &str, stop: &AtomicBool) -> Result<Vec<PathBuf>
         return Ok(rows);
     }
     let q = q.to_lowercase();
-    Ok(walk(dir)
+    let (entries, _) = walk_files(dir, stop)?;
+    Ok(entries
+        .into_iter()
         .take_while(|_| !stop.load(Ordering::Relaxed))
         .filter(|e| e.file_name().to_string_lossy().to_lowercase().contains(&q))
         .take(1000)
-        .map(|e| e.into_path())
+        .map(walkdir::DirEntry::into_path)
         .collect())
 }
 #[cfg(test)]
@@ -408,23 +582,46 @@ mod tests {
     }
 }
 
-pub struct Draft(tempfile::TempDir);
+pub struct Draft {
+    dir: tempfile::TempDir,
+    file: PathBuf,
+}
 impl Draft {
     pub fn new(bytes: &[u8]) -> Result<Self> {
+        Self::new_for("edit.txt", bytes)
+    }
+    /// Creates a temporary editing copy preserving a safe file extension from `name`.
+    pub fn new_for(name: &str, bytes: &[u8]) -> Result<Self> {
         let dir = tempfile::Builder::new()
             .prefix("Arke-local-edit-")
             .tempdir()?;
         safe_local(dir.path())?;
-        fs::write(dir.path().join("edit.txt"), bytes)?;
-        Ok(Self(dir))
+        let ext = Path::new(name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 16
+                    && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+            .unwrap_or("txt");
+        let file = dir.path().join(format!("edit.{ext}"));
+        fs::write(&file, bytes)?;
+        Ok(Self { dir, file })
     }
     pub fn path(&self) -> PathBuf {
-        self.0.path().join("edit.txt")
+        let _ = &self.dir;
+        self.file.clone()
     }
     pub fn open(&self) -> Result<()> {
-        Command::new(crate::term::system_exe("notepad.exe"))
-            .arg(self.path())
-            .spawn()?;
+        self.open_with(None)
+    }
+    pub fn open_with(&self, editor: Option<&Path>) -> Result<()> {
+        let exe = editor
+            .filter(|p| p.is_absolute() && p.is_file() && safe_local(p).is_ok())
+            .map(Path::to_owned)
+            .unwrap_or_else(|| crate::term::system_exe("notepad.exe"));
+        Command::new(exe).arg(self.path()).spawn()?;
         Ok(())
     }
     pub fn read(&self) -> Result<Vec<u8>> {
@@ -444,7 +641,8 @@ impl Draft {
 /// Snapshot for the existing status row. Limit native queries to once per second.
 #[cfg(windows)]
 pub fn usage() -> String {
-    use std::{sync::Mutex, time::Instant};
+    use parking_lot::Mutex;
+    use std::time::Instant;
     use windows_sys::Win32::{
         Foundation::FILETIME,
         System::{
@@ -453,9 +651,7 @@ pub fn usage() -> String {
         },
     };
     static LAST: Mutex<Option<(Instant, u64, u64, String)>> = Mutex::new(None);
-    let Ok(mut value) = LAST.try_lock() else {
-        return String::new();
-    };
+    let mut value = LAST.lock();
     if let Some((when, _, _, label)) = &*value
         && when.elapsed().as_secs() < 1
     {

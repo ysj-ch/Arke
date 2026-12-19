@@ -449,6 +449,7 @@ dependencies = [
  "crc32fast",
  "flume",
  "md-5 0.10.6",
+ "parking_lot",
  "portable-pty",
  "serde",
  "serde_json",

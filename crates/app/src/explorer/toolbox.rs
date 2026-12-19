@@ -49,24 +49,31 @@ impl Explorer {
         }
         self.write_query(query.clone(), None, true, w, cx);
         self.search.service.stop();
+        if let Some(prev) = self.search.quick_stop.take() {
+            prev.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.search.quick_stop = Some(Arc::clone(&stop));
         let generation = self.search.service.current_gen();
         let show_hidden = self.display.show_hidden;
         cx.spawn(async move |this, cx| {
             let r = cx
                 .background_executor()
                 .spawn(async move {
-                    let stop = std::sync::atomic::AtomicBool::new(false);
                     let paths = arke_native::tools::search(&root, &query, &stop)
                         .map_err(|e| e.to_string())?;
                     let mut hits = vec![];
                     for p in paths {
+                        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
                         let Ok(rel) = p.strip_prefix(&root) else {
                             continue;
                         };
                         if rel
                             .components()
                             .any(|c| !matches!(c, std::path::Component::Normal(_)))
-                            || arke_native::term::safe_local(&p).is_err()
+                            || !arke_native::term::safe_entry(&p)
                         {
                             continue;
                         }

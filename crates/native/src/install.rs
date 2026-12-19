@@ -227,6 +227,28 @@ impl Tx {
         }
         Ok(())
     }
+    fn replace_link(&mut self, p: PathBuf, target: &Path, fallback: &[u8]) -> Result<()> {
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent)?;
+            crate::term::safe_local(parent)?;
+        }
+        let prev = if p.try_exists()? {
+            crate::term::safe_local(&p)?;
+            ensure!(p.is_file(), "unexpected directory {}", p.display());
+            let old = self.backup.join(self.old.len().to_string());
+            fs::rename(&p, &old)
+                .with_context(|| format!("close Arke before updating {}", p.display()))?;
+            Some(old)
+        } else {
+            None
+        };
+        self.old.push((p.clone(), prev));
+        if fs::hard_link(target, &p).is_err() {
+            atomic(&p, fallback)?;
+        }
+        ensure!(fs::metadata(&p)?.len() == fallback.len() as u64, "installed file mismatch");
+        Ok(())
+    }
     fn finish(&mut self) -> Result<()> {
         let log = self
             .old
@@ -293,11 +315,15 @@ pub fn install(
             tx.replace(path, None)?;
         }
     }
-    for file in ["arke.exe", "ArkeSettings.exe", "ArkeShell.exe"] {
-        tx.replace(dir.join(file), Some(exe))?;
+    let main_exe = dir.join("arke.exe");
+    tx.replace(main_exe.clone(), Some(exe))?;
+    for file in ["ArkeSettings.exe", "ArkeShell.exe"] {
+        tx.replace_link(dir.join(file), &main_exe, exe)?;
     }
-    for file in ["arke.exe", "Recovery.exe", "Restore.exe"] {
-        tx.replace(guard.join(file), Some(exe))?;
+    let guard_exe = guard.join("arke.exe");
+    tx.replace(guard_exe.clone(), Some(exe))?;
+    for file in ["Recovery.exe", "Restore.exe"] {
+        tx.replace_link(guard.join(file), &guard_exe, exe)?;
     }
     for (name, data) in [
         ("LICENSE", include_bytes!("../../../LICENSE").as_slice()),

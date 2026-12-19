@@ -44,6 +44,8 @@ pub(crate) struct Search {
     pub(super) gone: Vec<PathBuf>,
     /// The keyboard cursor in the results.
     pub(crate) cursor: Option<usize>,
+    /// Cancel flag for the current Everything/ripgrep quick query, if running.
+    pub(super) quick_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// The results list's scroll position.
     pub(super) scroll: UniformListScrollHandle,
 }
@@ -62,6 +64,7 @@ impl Search {
             relevance: None,
             gone: Vec::new(),
             cursor: None,
+            quick_stop: None,
             scroll: UniformListScrollHandle::new(),
         }
     }
@@ -70,6 +73,9 @@ impl Search {
     /// starts with subfolders again.
     pub(super) fn end(&mut self) {
         self.service.stop();
+        if let Some(stop) = self.quick_stop.take() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.root = None;
         self.within = None;
         self.results = None;

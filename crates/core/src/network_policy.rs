@@ -34,6 +34,10 @@ pub struct Policy {
     pub resources: bool,
     /// Optional native tools, enabled in the installer.
     pub tools: bool,
+    /// Enabled native tool keys parsed once from `network.ini`.
+    tool_keys: Vec<String>,
+    /// Compile-time maximum network mode string for this build.
+    compile_max_manual: bool,
     /// SSH panel is both installed and permitted in this session.
     pub remote_panel: bool,
     /// Only record successful address bar launches after explicit opt-in.
@@ -110,6 +114,12 @@ impl Policy {
                 (bits > 0 && bits <= if addr.is_ipv4() { 32 } else { 128 }).then_some((addr, bits))
             })
             .collect();
+        let tool_keys: Vec<String> = get("tools")
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
         Self {
             mode,
             networks,
@@ -118,12 +128,18 @@ impl Policy {
             api: get("api") == "1",
             warm: mode == Mode::Manual && get("warm") == "1",
             admin: get("admin") == "1",
-            resources: get("tools").split(',').any(|t| t == "resource"),
-            tools: !get("tools").is_empty(),
-            remote_panel: mode == Mode::Manual && get("tools").split(',').any(|t| t == "remote"),
-            command_history: get("history") == "1"
-                && get("tools").split(',').any(|t| t == "commands"),
+            resources: tool_keys.iter().any(|t| t == "resource"),
+            tools: !tool_keys.is_empty(),
+            remote_panel: mode == Mode::Manual && tool_keys.iter().any(|t| t == "remote"),
+            command_history: get("history") == "1" && tool_keys.iter().any(|t| t == "commands"),
+            compile_max_manual: Mode::parse(max) == Mode::Manual,
+            tool_keys,
         }
+    }
+    /// Whether optional native tool `key` is permitted under the active policy snapshot.
+    pub fn tool_enabled(&self, key: &str, external: bool) -> bool {
+        (!external || (self.mode == Mode::Manual && self.compile_max_manual))
+            && self.tool_keys.iter().any(|t| t == key)
     }
     fn allows(&self, host: &str) -> bool {
         match self.mode {

@@ -1184,6 +1184,15 @@ pub(super) static ROWS: &[Row] = &[
     .sub()
     .words(&["history", "recent", "palette", "privacy"])
     .holds(on_off!(remember_commands)),
+    Row::new(
+        (P::Search, G::Ranking, 35),
+        "record-folder-commands",
+        "native.record_cmds",
+        search_page::record_folder_commands,
+    )
+    .sub()
+    .words(&["history", "command", "terminal", "folder", "privacy"])
+    .holds(on_off!(record_folder_commands)),
     // Context menu and keyboard shortcuts: the user's own lists.
     Row::new(
         (P::ContextMenu, G::Menu, 5),

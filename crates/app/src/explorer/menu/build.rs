@@ -337,72 +337,91 @@ impl Explorer {
                 .and_then(arke_core::remote::RemoteUrl::from_path)
                 .is_some_and(|u| u.scheme == arke_core::remote::Scheme::Sftp)
         {
-            let mut actions = vec![
-                MenuEntry::Separator,
-                item(
-                    crate::native_ui::l("terminal_here"),
-                    None,
-                    MenuCommand::Panel("terminal"),
-                ),
-                item(
-                    t!("dock.sync").into_owned(),
+            let mut actions = Vec::new();
+            if self.pane.split {
+                actions.push(item(
+                    t!("native.dual_sync").into_owned(),
                     None,
                     MenuCommand::Panel("sync"),
-                ),
-            ];
+                ));
+            }
             if matches!(targets.as_slice(), [(_, false)]) {
                 actions.push(item(
                     crate::native_ui::l("edit"),
                     None,
                     MenuCommand::Panel("edit"),
-                ))
+                ));
             }
-            add_rows(&mut entries, actions);
+            if !actions.is_empty() {
+                entries.push(MenuEntry::Separator);
+                add_rows(&mut entries, actions);
+            }
         }
         if !on_server && arke_core::network_policy::active().is_some_and(|p| p.tools) {
-            add_rows(
-                &mut entries,
-                vec![
-                    MenuEntry::Separator,
-                    item(
-                        t!("dock.terminal").into_owned(),
-                        None,
-                        MenuCommand::Panel("terminal"),
-                    ),
-                    if targets.iter().any(|(_, dir)| !*dir) {
-                        item(
-                            t!("dock.files").into_owned(),
-                            None,
-                            MenuCommand::Panel("files"),
-                        )
-                    } else {
-                        item(
-                            t!("dock.projects").into_owned(),
-                            None,
-                            MenuCommand::Panel("projects"),
-                        )
-                    },
-                    if targets.iter().any(|(_, dir)| !*dir) {
-                        item(
-                            t!("dock.preview").into_owned(),
-                            None,
-                            MenuCommand::Panel("preview"),
-                        )
-                    } else {
-                        item(
-                            t!("dock.sync").into_owned(),
-                            None,
-                            MenuCommand::Panel("sync"),
-                        )
-                    },
-                    item(
-                        t!("dock.disk").into_owned(),
-                        None,
-                        MenuCommand::Panel("disk"),
-                    ),
-                    item(t!("cmd.local_tools"), None, MenuCommand::Toolbox),
-                ],
-            );
+            let mut children = Vec::new();
+            let has_file = targets.iter().any(|(_, dir)| !*dir);
+            if has_file && arke_native::enabled("files", false) {
+                children.push(item(
+                    t!("dock.files").into_owned(),
+                    None,
+                    MenuCommand::Panel("files"),
+                ));
+            }
+            if has_file && arke_native::enabled("preview", false) {
+                children.push(item(
+                    t!("dock.preview").into_owned(),
+                    None,
+                    MenuCommand::Panel("preview"),
+                ));
+            }
+            if self.pane.split && arke_native::enabled("sync", false) {
+                children.push(item(
+                    t!("native.dual_sync").into_owned(),
+                    None,
+                    MenuCommand::Panel("sync"),
+                ));
+            }
+            if arke_native::enabled("projects", false)
+                && self
+                    .current_path()
+                    .is_some_and(arke_native::tools::has_project_marker)
+            {
+                children.push(item(
+                    t!("dock.projects").into_owned(),
+                    None,
+                    MenuCommand::Panel("projects"),
+                ));
+            }
+            if arke_native::enabled("disk", false) {
+                children.push(item(
+                    t!("dock.disk").into_owned(),
+                    None,
+                    MenuCommand::Panel("disk"),
+                ));
+            }
+            if arke_native::enabled("commands", false) {
+                children.push(item(
+                    crate::native_ui::l("commands"),
+                    Some("Ctrl+Shift+H"),
+                    MenuCommand::Panel("commands"),
+                ));
+            }
+            if !children.is_empty() {
+                let label = t!("native.toolbox_menu").into_owned();
+                entries.push(MenuEntry::Separator);
+                entries.push(MenuEntry::Submenu {
+                    access: own_access("arke_tools", &label, None),
+                    label: label.into(),
+                    enabled: true,
+                    icon: None,
+                    glyph: None,
+                    children,
+                    shell: false,
+                    lazy: None,
+                    key: Some("arke_tools"),
+                    pin: None,
+                });
+            }
         }
         let mut menu = ContextMenu::new(position, entries, cx.focus_handle(), targets);
         // Shift held, as File Explorer: the Windows menu includes commands registered to show

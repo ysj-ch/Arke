@@ -1,42 +1,48 @@
-//! In-place result and history pages reuse the current explorer tab.
+//! Native card-styled tool sheets for checksums, previews, disk usage, project status,
+//! remote text editing, and per-folder command snippets.
 use super::*;
 use crate::{
     assets::Icon,
     native_ui::{button, icon},
+    text_input::{InputEvent, TextInput},
 };
 use arke_native::{history, tools};
-use gpui::{ClipboardItem, FocusHandle, WeakEntity};
+use gpui::{ClipboardItem, FocusHandle, Subscription, WeakEntity};
+use std::path::Path;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::path::Path;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SheetKind {
-    Tools,
     Commands,
     Files,
     Preview,
     Disk,
     Projects,
-    Sync,
     RemoteEdit,
 }
+
 impl SheetKind {
     fn from_key(key: &str) -> Self {
         match key {
-            "tools" => Self::Tools,
             "commands" => Self::Commands,
             "files" => Self::Files,
             "preview" => Self::Preview,
             "disk" => Self::Disk,
             "projects" => Self::Projects,
-            "sync" | "apply" => Self::Sync,
             "edit" => Self::RemoteEdit,
-            _ => Self::Tools,
+            _ => Self::Commands,
         }
     }
 }
+
+struct ChecksumCard {
+    path: PathBuf,
+    rows: Vec<(String, String)>,
+}
+
 pub(crate) struct Sheet {
     kind: SheetKind,
     edit: Option<EditCopy>,
@@ -44,20 +50,52 @@ pub(crate) struct Sheet {
     view: Entity<Explorer>,
     title: String,
     body: String,
+    checksums: Vec<ChecksumCard>,
     disk: Option<tools::DiskReport>,
     records: Vec<history::Record>,
+    cmd_input: Option<Entity<TextInput>>,
+    hash_input: Option<Entity<TextInput>>,
+    notice: String,
+    _sub: Option<Subscription>,
     source: PathBuf,
     peer: Option<PathBuf>,
     focus: FocusHandle,
     stop: Arc<AtomicBool>,
-    ready: bool,
-    approved: Option<std::collections::HashSet<PathBuf>>,
 }
+
 impl Drop for Sheet {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
     }
 }
+
+fn parse_checksum_rows(raw: &str) -> Vec<(String, String)> {
+    raw.lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            let (label, value) = trimmed.split_once(char::is_whitespace)?;
+            let value = value.trim();
+            if label.is_empty() || value.is_empty() {
+                None
+            } else {
+                Some((label.to_owned(), value.to_owned()))
+            }
+        })
+        .collect()
+}
+
+fn sheet_section() -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(theme::s_8())
+        .p(theme::s_12())
+        .bg(theme::surface())
+        .border_1()
+        .border_color(theme::line())
+        .rounded(theme::r_paper())
+}
+
 impl Workspace {
     pub(super) fn native_action(
         &mut self,
@@ -99,8 +137,16 @@ impl Workspace {
                     let tab = &self.tabs[self.active];
                     let lv = tab.panes[0].view.clone();
                     let rv = tab.panes[1].view.clone();
-                    let lp = lv.read(cx).current_path().map(Path::to_owned).unwrap_or_else(|| path.clone());
-                    let rp = rv.read(cx).current_path().map(Path::to_owned).unwrap_or(peer);
+                    let lp = lv
+                        .read(cx)
+                        .current_path()
+                        .map(Path::to_owned)
+                        .unwrap_or_else(|| path.clone());
+                    let rp = rv
+                        .read(cx)
+                        .current_path()
+                        .map(Path::to_owned)
+                        .unwrap_or(peer);
                     (lp, rp, lv, Some(rv))
                 } else {
                     (path.clone(), peer, view.clone(), None)
@@ -117,7 +163,9 @@ impl Workspace {
             let owner = cx.weak_entity();
             let hub = self.services.remotes.clone();
             self.dock.sync = Some(cx.new(|cx| {
-                super::sync::SyncPanel::new(owner, hub, left_view, right_view, left_path, right_path, cx)
+                super::sync::SyncPanel::new(
+                    owner, hub, left_view, right_view, left_path, right_path, cx,
+                )
             }));
             cx.notify();
             return;
@@ -128,7 +176,7 @@ impl Workspace {
             }
             return;
         }
-        if remote_edit.is_none() && key != "tools" && !arke_native::enabled(key, false) {
+        if remote_edit.is_none() && !arke_native::enabled(key, false) {
             view.read(cx).panel_notice(&l("disabled"));
             return;
         }
@@ -139,20 +187,41 @@ impl Workspace {
             return;
         }
         let source = path.clone();
-        let to = None;
         let owner = cx.weak_entity();
         let view = view.clone();
         let focus = cx.focus_handle();
-        focus.focus(w, cx);
-        self.dock.origin = Some(view.entity_id());
-        self.dock.cwd = Some(path);
-        let key = key.to_owned();
         let kind = if remote_edit.is_some() {
             SheetKind::RemoteEdit
         } else {
-            SheetKind::from_key(&key)
+            SheetKind::from_key(key)
         };
+        if kind != SheetKind::Commands && kind != SheetKind::Files {
+            focus.focus(w, cx);
+        }
+        self.dock.origin = Some(view.entity_id());
+        self.dock.cwd = Some(path);
+        let key = key.to_owned();
+        let hub = self.services.remotes.clone();
         self.dock.view = Some(cx.new(|cx| {
+            let cmd_input = (kind == SheetKind::Commands)
+                .then(|| cx.new(|cx| TextInput::new(l("cmd_placeholder"), cx)));
+            let hash_input = (kind == SheetKind::Files)
+                .then(|| cx.new(|cx| TextInput::new(l("hash_compare"), cx)));
+            let sub = if let Some(input) = &cmd_input {
+                Some(cx.subscribe(input, |s: &mut Sheet, _, e: &InputEvent, cx| {
+                    if matches!(e, InputEvent::Confirm) {
+                        s.add_manual_command(cx);
+                    }
+                }))
+            } else {
+                hash_input.as_ref().map(|input| {
+                    cx.subscribe(input, |_, _, e: &InputEvent, cx| {
+                        if matches!(e, InputEvent::Changed | InputEvent::Confirm) {
+                            cx.notify();
+                        }
+                    })
+                })
+            };
             let mut sheet = Sheet {
                 kind,
                 edit: None,
@@ -160,42 +229,41 @@ impl Workspace {
                 view,
                 title: l(&key),
                 body: l("loading"),
+                checksums: Vec::new(),
                 disk: None,
                 source,
-                peer: to,
+                peer: None,
                 focus,
                 stop: Arc::new(AtomicBool::new(false)),
                 records: vec![],
-                ready: false,
-                approved: None,
+                cmd_input,
+                hash_input,
+                notice: String::new(),
+                _sub: sub,
             };
             if let Some(url) = remote_edit {
-                sheet.remote_edit(url, self.services.remotes.clone(), cx)
-            } else if kind == SheetKind::Tools {
-                sheet.body = l("tools")
+                sheet.remote_edit(url, hub, cx);
             } else {
-                sheet.load(key, items, cx)
+                sheet.load(key, items, cx);
             }
             sheet
         }));
         cx.notify()
     }
 }
+
 impl Sheet {
     fn load(&mut self, key: String, items: Vec<PathBuf>, cx: &mut Context<Self>) {
         let dir = self.source.clone();
-        let to = self.peer.clone();
         let stop = self.stop.clone();
-        let approved = self.approved.take();
-        self.ready = false;
         self.body = l("loading");
         cx.notify();
         cx.spawn(async move |weak, cx| {
-            let (out, rows, preview, disk_report) = cx
+            let (out, rows, checksums, disk_report) = cx
                 .background_executor()
                 .spawn(async move {
                     let mut records = vec![];
-                    let mut preview = None;
+                    let mut checksums = vec![];
                     let mut disk_report = None;
                     let r = (|| {
                         Ok::<_, String>(match key.as_str() {
@@ -209,7 +277,11 @@ impl Sheet {
                                 for p in items {
                                     let sum =
                                         tools::checksum(&p, &stop).map_err(|e| e.to_string())?;
-                                    lines.push(format!("{}\n{}", p.display(), sum))
+                                    lines.push(format!("{}\n{}", p.display(), sum));
+                                    checksums.push(ChecksumCard {
+                                        path: p,
+                                        rows: parse_checksum_rows(&sum),
+                                    });
                                 }
                                 lines.join("\n\n")
                             }
@@ -224,13 +296,14 @@ impl Sheet {
                                 let report =
                                     tools::disk_report(&dir, &stop).map_err(|e| e.to_string())?;
                                 let mut lines = vec![format!(
-                                    "{} files · {} B{}",
+                                    "{} {} · {} B{}",
                                     report.files,
+                                    l("disk_files"),
                                     report.total_bytes,
                                     if report.truncated {
-                                        " (truncated at 100000 files)"
+                                        format!(" {}", l("disk_truncated"))
                                     } else {
-                                        ""
+                                        String::new()
                                     }
                                 )];
                                 for (bytes, p) in &report.largest {
@@ -240,37 +313,22 @@ impl Sheet {
                                 lines.join("\n")
                             }
                             "projects" => tools::project(&dir, &stop).map_err(|e| e.to_string())?,
-                            "apply" | "sync" => {
-                                let apply = key == "apply";
-                                let (report, seen) = tools::sync(
-                                    &dir,
-                                    to.as_deref().ok_or("No peer")?,
-                                    if apply {
-                                        Some(approved.as_ref().ok_or("Refresh preview")?)
-                                    } else {
-                                        None
-                                    },
-                                    &stop,
-                                )
-                                .map_err(|e| e.to_string())?;
-                                if !apply && !seen.is_empty() {
-                                    preview = Some(seen)
-                                }
-                                report
-                            }
                             _ => String::new(),
                         })
                     })();
-                    (r, records, preview, disk_report)
+                    (r, records, checksums, disk_report)
                 })
                 .await;
             let _ = weak.update(cx, |s, cx| {
-                s.ready = out.is_ok() && preview.is_some();
-                s.approved = preview;
+                s.checksums = checksums;
                 s.disk = disk_report;
                 s.body = out.unwrap_or_else(|err| err);
-                if s.body.is_empty() {
-                    s.body = l("empty")
+                if s.body.is_empty() && s.kind != SheetKind::Commands {
+                    s.body = if s.kind == SheetKind::Projects {
+                        l("project_empty")
+                    } else {
+                        l("empty")
+                    };
                 }
                 s.records = rows;
                 cx.notify()
@@ -278,6 +336,60 @@ impl Sheet {
         })
         .detach()
     }
+
+    fn add_manual_command(&mut self, cx: &mut Context<Self>) {
+        let Some(input) = self.cmd_input.clone() else {
+            return;
+        };
+        let cmd = input.read(cx).text().trim().to_owned();
+        if cmd.is_empty() {
+            return;
+        }
+        if arke_native::history::secret(&cmd) {
+            self.notice = l("cmd_secret_rejected");
+            cx.notify();
+            return;
+        }
+        self.notice.clear();
+        let dir = self.source.clone();
+        cx.spawn(async move |me, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { history::change(&dir, &cmd, "add_manual") })
+                .await;
+            let _ = me.update(cx, |s, cx| {
+                match result {
+                    Ok(list) => {
+                        s.records = list;
+                        if let Some(inp) = &s.cmd_input {
+                            inp.update(cx, |i, cx| i.set_text("", cx));
+                        }
+                    }
+                    Err(e) => s.notice = e.to_string(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn update_history(&mut self, cmd: String, action: &'static str, cx: &mut Context<Self>) {
+        let dir = self.source.clone();
+        cx.spawn(async move |me, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { history::change(&dir, &cmd, action) })
+                .await;
+            if let Ok(list) = result {
+                let _ = me.update(cx, |s, cx| {
+                    s.records = list;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     fn return_to_files(&self, cmd: Option<String>, w: &mut Window, cx: &mut Context<Self>) {
         let _ = self.owner.update(cx, |s, cx| {
             s.dock.view = None;
@@ -289,7 +401,430 @@ impl Sheet {
             cx.notify()
         });
     }
+
+    fn send_cmd_to_terminal(&self, cmd: String, w: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.owner.update(cx, |s, cx| {
+            s.dock.view = None;
+            s.send_to_terminal(cmd, w, cx);
+        });
+    }
+
+    fn render_checksums(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let expected = self
+            .hash_input
+            .as_ref()
+            .map(|i| i.read(cx).text().trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let mut col = div().flex().flex_col().gap(theme::s_12()).pb(theme::s_12());
+        if let Some(input) = &self.hash_input {
+            let mut matched = false;
+            if !expected.is_empty() {
+                matched = self
+                    .checksums
+                    .iter()
+                    .flat_map(|c| c.rows.iter())
+                    .any(|(_, v)| v.to_ascii_lowercase() == expected);
+            }
+            col = col.child(
+                sheet_section()
+                    .flex_row()
+                    .items_center()
+                    .gap(theme::s_8())
+                    .child(div().flex_1().min_w_0().child(input.clone()))
+                    .when(!expected.is_empty(), |d| {
+                        let (bg, fg) = if matched {
+                            (theme::signal_wash(), theme::signal())
+                        } else {
+                            (theme::danger_wash(false), theme::danger())
+                        };
+                        d.child(theme::type_dense(
+                            div()
+                                .px(theme::s_8())
+                                .py(px(2.))
+                                .rounded(theme::r_row())
+                                .bg(bg)
+                                .text_color(fg)
+                                .child(if matched {
+                                    format!("✓ {}", l("hash_match"))
+                                } else {
+                                    format!("× {}", l("hash_mismatch"))
+                                }),
+                        ))
+                    }),
+            );
+        }
+        for (ci, card) in self.checksums.iter().enumerate() {
+            let mut c = sheet_section().child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme::s_8())
+                    .child(
+                        gpui::svg()
+                            .path(Icon::FileExt.path())
+                            .size(px(14.))
+                            .text_color(theme::text_muted()),
+                    )
+                    .child(theme::type_card_heading(
+                        div().truncate().child(card.path.display().to_string()),
+                    )),
+            );
+            for (ri, (alg, val)) in card.rows.iter().enumerate() {
+                let copy_val = val.clone();
+                let alg_label = alg.clone();
+                let is_hit = !expected.is_empty() && val.to_ascii_lowercase() == expected;
+                c = c.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(theme::s_8())
+                        .px(theme::s_8())
+                        .py(px(4.))
+                        .rounded(theme::r_row())
+                        .when(is_hit, |d| d.bg(theme::signal_wash()))
+                        .hover(|d| d.bg(theme::wash()))
+                        .child(theme::type_caption(
+                            div()
+                                .w(px(62.))
+                                .flex_none()
+                                .text_color(theme::text_muted())
+                                .child(alg.clone()),
+                        ))
+                        .child(theme::type_mono(
+                            div().flex_1().min_w_0().truncate().child(val.clone()),
+                        ))
+                        .child(button(
+                            ("copy-hash", ci * 10 + ri),
+                            l("copy"),
+                            false,
+                            cx.listener(move |s, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_val.clone()));
+                                s.notice = format!("{} {alg_label}", l("copied"));
+                                cx.notify();
+                            }),
+                        )),
+                );
+            }
+            col = col.child(c);
+        }
+        col
+    }
+
+    fn render_projects(&self) -> gpui::Div {
+        let mut manifests = Vec::new();
+        let mut status_lines = Vec::new();
+        for line in self.body.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if Path::new(trimmed).is_absolute() {
+                manifests.push(trimmed.to_owned());
+            } else {
+                status_lines.push(trimmed.to_owned());
+            }
+        }
+        let mut col = div().flex().flex_col().gap(theme::s_12()).pb(theme::s_12());
+        if manifests.is_empty() && status_lines.is_empty() {
+            return col.child(
+                sheet_section().child(
+                    div()
+                        .text_color(theme::text_muted())
+                        .child(l("project_empty")),
+                ),
+            );
+        }
+        if !manifests.is_empty() {
+            let mut c = sheet_section().child(theme::type_card_heading(
+                div().child(l("project_manifests")),
+            ));
+            for m in manifests {
+                c = c.child(theme::type_mono(
+                    div()
+                        .px(theme::s_8())
+                        .py(px(2.))
+                        .rounded(theme::r_row())
+                        .bg(theme::wash())
+                        .child(m),
+                ));
+            }
+            col = col.child(c);
+        }
+        if !status_lines.is_empty() {
+            let mut c = sheet_section().child(theme::type_card_heading(
+                div().child(l("project_status")),
+            ));
+            for s in status_lines.into_iter().take(200) {
+                let badge_bg = if s.starts_with("D ") || s.starts_with(" D") {
+                    Some(theme::danger_wash(false))
+                } else if s.starts_with("M ")
+                    || s.starts_with(" M")
+                    || s.starts_with("A ")
+                    || s.starts_with("??")
+                {
+                    Some(theme::signal_wash())
+                } else {
+                    None
+                };
+                c = c.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(theme::s_8())
+                        .px(theme::s_8())
+                        .py(px(2.))
+                        .rounded(theme::r_row())
+                        .when_some(badge_bg, gpui::Styled::bg)
+                        .child(theme::type_mono(div().flex_1().min_w_0().child(s))),
+                );
+            }
+            col = col.child(c);
+        }
+        col
+    }
+
+    fn render_commands(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let mut col = div().flex().flex_col().gap(theme::s_12()).pb(theme::s_12());
+        if let Some(input) = &self.cmd_input {
+            col = col.child(
+                sheet_section()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(theme::s_8())
+                            .child(div().flex_1().min_w_0().child(input.clone()))
+                            .child(button(
+                                "cmd-add-btn",
+                                l("cmd_add"),
+                                true,
+                                cx.listener(|s, _, _, cx| s.add_manual_command(cx)),
+                            )),
+                    )
+                    .child(theme::type_caption(
+                        div()
+                            .text_color(theme::text_muted())
+                            .child(if self.notice.is_empty() {
+                                l("cmd_send_hint")
+                            } else {
+                                self.notice.clone()
+                            }),
+                    )),
+            );
+        }
+        let mut list_card = sheet_section();
+        if self.records.is_empty() {
+            list_card = list_card.child(
+                div()
+                    .py(theme::s_8())
+                    .text_color(theme::text_muted())
+                    .child(l("cmd_empty")),
+            );
+        } else {
+            for (idx, r) in self.records.iter().enumerate().take(500) {
+                let cmd = r.text.clone();
+                let addr_cmd = cmd.clone();
+                let pin = cmd.clone();
+                let remove = cmd.clone();
+                list_card = list_card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(theme::s_4())
+                        .px(theme::s_4())
+                        .py(px(2.))
+                        .rounded(theme::r_row())
+                        .hover(|d| d.bg(theme::wash()))
+                        .child(button(
+                            ("pin", idx),
+                            if r.pin { "★" } else { "☆" },
+                            r.pin,
+                            cx.listener(move |s, _, _, cx| {
+                                s.update_history(pin.clone(), "pin", cx);
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .id(("record", idx))
+                                .flex_1()
+                                .min_w_0()
+                                .cursor_pointer()
+                                .truncate()
+                                .child(theme::type_mono(div().child(cmd.clone())))
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.send_cmd_to_terminal(cmd.clone(), w, cx);
+                                })),
+                        )
+                        .child(button(
+                            ("addr", idx),
+                            l("cmd_addr"),
+                            false,
+                            cx.listener(move |s, _, w, cx| {
+                                s.return_to_files(Some(addr_cmd.clone()), w, cx);
+                            }),
+                        ))
+                        .child(button(
+                            ("delete", idx),
+                            l("remove"),
+                            false,
+                            cx.listener(move |s, _, _, cx| {
+                                s.update_history(remove.clone(), "remove", cx);
+                            }),
+                        )),
+                );
+            }
+        }
+        col.child(list_card)
+    }
+
+    fn render_disk(&self, report: &tools::DiskReport, cx: &mut Context<Self>) -> gpui::Div {
+        let total = report.total_bytes.max(1) as f64;
+        let fmt = |b: u64| {
+            const KB: f64 = 1024.;
+            const MB: f64 = KB * 1024.;
+            const GB: f64 = MB * 1024.;
+            let v = b as f64;
+            if v >= GB {
+                format!("{:.2} GiB", v / GB)
+            } else if v >= MB {
+                format!("{:.1} MiB", v / MB)
+            } else if v >= KB {
+                format!("{:.1} KiB", v / KB)
+            } else {
+                format!("{b} B")
+            }
+        };
+        let mut col = div().flex().flex_col().gap(theme::s_12()).pb(theme::s_12());
+        col = col.child(sheet_section().child(
+            div()
+                .flex()
+                .items_center()
+                .gap(theme::s_12())
+                .child(theme::type_card_heading(div().child(fmt(report.total_bytes))))
+                .child(theme::type_caption(
+                    div().text_color(theme::text_muted()).child(format!(
+                        "{} {}{}",
+                        report.files,
+                        l("disk_files"),
+                        if report.truncated {
+                            format!("  {}", l("disk_truncated"))
+                        } else {
+                            String::new()
+                        }
+                    )),
+                )),
+        ));
+        let mut dirs_card = sheet_section().child(theme::type_card_heading(div().child(l("disk_folders"))));
+        for (i, (bytes, path)) in report.folders.iter().enumerate() {
+            let pct = (*bytes as f64 / total).clamp(0., 1.);
+            let target = path.clone();
+            let name = path
+                .strip_prefix(&self.source)
+                .ok()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| l("disk_root_files"));
+            dirs_card = dirs_card.child(
+                div()
+                    .id(("disk-dir", i))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap(theme::s_8())
+                    .h(px(26.))
+                    .px(theme::s_8())
+                    .rounded(theme::r_row())
+                    .cursor_pointer()
+                    .hover(|d| d.bg(theme::wash()))
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        let dest = target.clone();
+                        let _ = s.owner.update(cx, |ws, cx| {
+                            ws.dock.view = None;
+                            s.view.update(cx, |v, cx| {
+                                v.navigate(dest, arke_core::NavKind::New, cx);
+                            });
+                            s.view.read(cx).focus_handle(cx).focus(w, cx);
+                            cx.notify();
+                        });
+                    }))
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(gpui::relative(pct as f32))
+                            .rounded(theme::r_row())
+                            .bg(theme::signal().opacity(0.16)),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().child(name))
+                    .child(theme::type_caption(
+                        div()
+                            .w(px(84.))
+                            .text_color(theme::text_muted())
+                            .child(fmt(*bytes)),
+                    ))
+                    .child(theme::type_caption(
+                        div()
+                            .w(px(48.))
+                            .text_color(theme::text_muted())
+                            .child(format!("{:.1}%", pct * 100.)),
+                    )),
+            );
+        }
+        col = col.child(dirs_card);
+        let mut files_card = sheet_section().child(theme::type_card_heading(div().child(l("disk_largest"))));
+        for (i, (bytes, path)) in report.largest.iter().enumerate() {
+            let pct = (*bytes as f64 / total).clamp(0., 1.);
+            let parent = path.parent().map(Path::to_owned);
+            let label = path
+                .strip_prefix(&self.source)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| path.display().to_string());
+            files_card = files_card.child(
+                div()
+                    .id(("disk-file", i))
+                    .flex()
+                    .items_center()
+                    .gap(theme::s_8())
+                    .h(px(24.))
+                    .px(theme::s_8())
+                    .rounded(theme::r_row())
+                    .cursor_pointer()
+                    .hover(|d| d.bg(theme::wash()))
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        if let Some(dest) = parent.clone() {
+                            let _ = s.owner.update(cx, |ws, cx| {
+                                ws.dock.view = None;
+                                s.view.update(cx, |v, cx| {
+                                    v.navigate(dest, arke_core::NavKind::New, cx);
+                                });
+                                s.view.read(cx).focus_handle(cx).focus(w, cx);
+                                cx.notify();
+                            });
+                        }
+                    }))
+                    .child(theme::type_dense(
+                        div().flex_1().min_w_0().truncate().child(label),
+                    ))
+                    .child(theme::type_caption(
+                        div()
+                            .w(px(84.))
+                            .text_color(theme::text_muted())
+                            .child(fmt(*bytes)),
+                    ))
+                    .child(theme::type_caption(
+                        div()
+                            .w(px(48.))
+                            .text_color(theme::text_muted())
+                            .child(format!("{:.1}%", pct * 100.)),
+                    )),
+            );
+        }
+        col.child(files_card)
+    }
 }
+
 impl Render for Sheet {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut bar = div()
@@ -311,233 +846,50 @@ impl Render for Sheet {
                     .truncate()
                     .text_color(theme::text_muted())
                     .child(self.source.display().to_string()),
-            ))
-            .child(icon(
-                "copy",
-                Icon::Copy,
-                l("copy"),
-                cx.listener(|s, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(s.body.clone()))
-                }),
             ));
+        if !self.notice.is_empty() && self.kind != SheetKind::Commands {
+            bar = bar.child(theme::type_caption(
+                div().text_color(theme::signal()).child(self.notice.clone()),
+            ));
+        }
+        bar = bar.child(icon(
+            "copy",
+            Icon::Copy,
+            l("copy"),
+            cx.listener(|s, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(s.body.clone()))
+            }),
+        ));
         if self.edit.is_some() {
             bar = bar.child(button(
                 "publish",
                 l("publish"),
                 true,
                 cx.listener(|s, _, _, cx| s.publish(cx)),
-            ))
+            ));
         }
-        if self.ready {
-            bar = bar.child(button(
-                "confirm",
-                l("copy_missing"),
-                true,
-                cx.listener(|s, _, _, cx| s.load("apply".into(), vec![], cx)),
-            ))
-        }
-        let mut list = div()
+        let body = match self.kind {
+            SheetKind::Files if !self.checksums.is_empty() => self.render_checksums(cx),
+            SheetKind::Projects => self.render_projects(),
+            SheetKind::Commands => self.render_commands(cx),
+            SheetKind::Disk => {
+                if let Some(report) = &self.disk {
+                    self.render_disk(report, cx)
+                } else {
+                    sheet_section().child(theme::type_mono(div().child(self.body.clone())))
+                }
+            }
+            SheetKind::Preview | SheetKind::RemoteEdit | SheetKind::Files => sheet_section().child(
+                theme::type_mono(div().child(self.body.chars().take(120_000).collect::<String>())),
+            ),
+        };
+        let list = div()
             .id("file-report")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .overflow_x_scroll();
-        if self.kind == SheetKind::Tools {
-            let mut options = div().flex().flex_col().items_start().gap(theme::s_8());
-            for key in [
-                "terminal", "commands", "search", "files", "preview", "projects", "disk", "sync",
-            ] {
-                if key != "terminal" && !arke_native::enabled(key, false) {
-                    continue;
-                }
-                options = options.child(button(
-                    key,
-                    l(key),
-                    false,
-                    cx.listener(move |s, _, w, cx| {
-                        let _ = s.owner.update(cx, |owner, cx| {
-                            owner.dock.view = None;
-                            s.view.read(cx).focus_handle(cx).focus(w, cx);
-                            owner.panel_action(key, &s.view, w, cx);
-                            cx.notify();
-                        });
-                    }),
-                ));
-            }
-            list = list.child(options)
-        } else if let Some(report) = &self.disk {
-            let total = report.total_bytes.max(1) as f64;
-            let fmt = |b: u64| {
-                const KB: f64 = 1024.;
-                const MB: f64 = KB * 1024.;
-                const GB: f64 = MB * 1024.;
-                let v = b as f64;
-                if v >= GB {
-                    format!("{:.2} GiB", v / GB)
-                } else if v >= MB {
-                    format!("{:.1} MiB", v / MB)
-                } else if v >= KB {
-                    format!("{:.1} KiB", v / KB)
-                } else {
-                    format!("{b} B")
-                }
-            };
-            list = list.child(theme::type_caption(
-                div().pb(theme::s_8()).text_color(theme::text_muted()).child(format!(
-                    "{} {}  ·  {}{}",
-                    report.files,
-                    l("disk_files"),
-                    fmt(report.total_bytes),
-                    if report.truncated {
-                        format!("  {}", l("disk_truncated"))
-                    } else {
-                        String::new()
-                    }
-                )),
-            ));
-            list = list.child(theme::type_card_heading(div().py(theme::s_4()).child(l("disk_folders"))));
-            for (i, (bytes, path)) in report.folders.iter().enumerate() {
-                let pct = (*bytes as f64 / total).clamp(0., 1.);
-                let target = path.clone();
-                let name = path
-                    .strip_prefix(&self.source)
-                    .ok()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| l("disk_root_files"));
-                list = list.child(
-                    div()
-                        .id(("disk-dir", i))
-                        .relative()
-                        .flex()
-                        .items_center()
-                        .gap(theme::s_8())
-                        .h(px(26.))
-                        .px(theme::s_8())
-                        .rounded(theme::r_row())
-                        .cursor_pointer()
-                        .hover(|d| d.bg(theme::wash()))
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            let dest = target.clone();
-                            let _ = s.owner.update(cx, |ws, cx| {
-                                ws.dock.view = None;
-                                s.view.update(cx, |v, cx| {
-                                    v.navigate(dest, arke_core::NavKind::New, cx);
-                                });
-                                s.view.read(cx).focus_handle(cx).focus(w, cx);
-                                cx.notify();
-                            });
-                        }))
-                        .child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top_0()
-                                .bottom_0()
-                                .w(gpui::relative(pct as f32))
-                                .rounded(theme::r_row())
-                                .bg(theme::signal().opacity(0.16)),
-                        )
-                        .child(div().flex_1().min_w_0().truncate().child(name))
-                        .child(theme::type_caption(
-                            div().w(px(84.)).text_color(theme::text_muted()).child(fmt(*bytes)),
-                        ))
-                        .child(theme::type_caption(
-                            div()
-                                .w(px(48.))
-                                .text_color(theme::text_muted())
-                                .child(format!("{:.1}%", pct * 100.)),
-                        )),
-                );
-            }
-            list = list.child(theme::type_card_heading(div().pt(theme::s_12()).pb(theme::s_4()).child(l("disk_largest"))));
-            for (i, (bytes, path)) in report.largest.iter().enumerate() {
-                let pct = (*bytes as f64 / total).clamp(0., 1.);
-                let parent = path.parent().map(Path::to_owned);
-                let label = path
-                    .strip_prefix(&self.source)
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|_| path.display().to_string());
-                list = list.child(
-                    div()
-                        .id(("disk-file", i))
-                        .flex()
-                        .items_center()
-                        .gap(theme::s_8())
-                        .h(px(24.))
-                        .px(theme::s_8())
-                        .rounded(theme::r_row())
-                        .cursor_pointer()
-                        .hover(|d| d.bg(theme::wash()))
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            if let Some(dest) = parent.clone() {
-                                let _ = s.owner.update(cx, |ws, cx| {
-                                    ws.dock.view = None;
-                                    s.view.update(cx, |v, cx| {
-                                        v.navigate(dest, arke_core::NavKind::New, cx);
-                                    });
-                                    s.view.read(cx).focus_handle(cx).focus(w, cx);
-                                    cx.notify();
-                                });
-                            }
-                        }))
-                        .child(theme::type_dense(div().flex_1().min_w_0().truncate().child(label)))
-                        .child(theme::type_caption(
-                            div().w(px(84.)).text_color(theme::text_muted()).child(fmt(*bytes)),
-                        ))
-                        .child(theme::type_caption(
-                            div()
-                                .w(px(48.))
-                                .text_color(theme::text_muted())
-                                .child(format!("{:.1}%", pct * 100.)),
-                        )),
-                );
-            }
-        } else if self.records.is_empty() {
-            list = list.child(theme::type_mono(
-                div().child(self.body.chars().take(120000).collect::<String>()),
-            ));
-        } else {
-            for (idx, r) in self.records.iter().enumerate().take(500) {
-                let cmd = r.text.clone();
-                let pin = cmd.clone();
-                let remove = cmd.clone();
-                let row = div()
-                    .flex()
-                    .items_center()
-                    .rounded(theme::r_row())
-                    .hover(|d| d.bg(theme::wash()))
-                    .child(button(
-                        ("pin", idx),
-                        if r.pin { "★" } else { "☆" },
-                        r.pin,
-                        cx.listener(move |s, _, _, cx| {
-                            s.update_history(pin.clone(), "pin", cx);
-                        }),
-                    ))
-                    .child(
-                        div()
-                            .id(("record", idx))
-                            .flex_1()
-                            .min_w_0()
-                            .cursor_pointer()
-                            .truncate()
-                            .child(cmd.clone())
-                            .on_click(cx.listener(move |s, _, w, cx| {
-                                s.return_to_files(Some(cmd.clone()), w, cx)
-                            })),
-                    )
-                    .child(button(
-                        ("delete", idx),
-                        l("remove"),
-                        false,
-                        cx.listener(move |s, _, _, cx| {
-                            s.update_history(remove.clone(), "remove", cx);
-                        }),
-                    ));
-                list = list.child(row);
-            }
-        }
+            .overflow_x_scroll()
+            .child(body);
         div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|s, e: &gpui::KeyDownEvent, w, cx| {
@@ -564,23 +916,8 @@ struct EditCopy {
     url: RemoteUrl,
     prior: arke_remote::Revision,
 }
+
 impl Sheet {
-    fn update_history(&mut self, cmd: String, action: &'static str, cx: &mut Context<Self>) {
-        let dir = self.source.clone();
-        cx.spawn(async move |me, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { history::change(&dir, &cmd, action) })
-                .await;
-            if let Ok(list) = result {
-                let _ = me.update(cx, |s, cx| {
-                    s.records = list;
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
     fn remote_edit(
         &mut self,
         url: RemoteUrl,
@@ -623,6 +960,7 @@ impl Sheet {
         })
         .detach();
     }
+
     fn publish(&mut self, cx: &mut Context<Self>) {
         if let Some(copy) = self.edit.take() {
             let Some(hub) = self

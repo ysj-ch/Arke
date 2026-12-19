@@ -964,6 +964,8 @@ pub(crate) struct Settings {
     /// Remember the commands run from the palette, which it lists first; off stops recording
     /// them (#977).
     pub(crate) remember_commands: bool,
+    /// Automatically record address-bar commands per folder (DPAPI encrypted; never records terminal keys).
+    pub(crate) record_folder_commands: bool,
     /// Home lists the files recently used (Windows' own list), unless this is off (#710 #1021).
     pub(crate) home_recent_files: bool,
     /// Network locations added to global search by the user. One index each; the last index is used when offline.
@@ -1310,6 +1312,7 @@ impl Default for Settings {
             search_history: true,
             remember_folders: true,
             remember_commands: true,
+            record_folder_commands: false,
             home_recent_files: true,
             net_places: Vec::new(),
             net_places_removed: Vec::new(),

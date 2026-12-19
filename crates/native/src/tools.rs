@@ -412,6 +412,27 @@ fn run(bin: &Path, args: &[&str], root: &Path, stop: &AtomicBool) -> Result<Stri
     let data = read.join().map_err(|_| anyhow::anyhow!("reader stopped"))?;
     Ok(String::from_utf8_lossy(&data).into_owned())
 }
+/// Returns true when `dir` or a nearby ancestor holds a recognized VCS or build manifest.
+pub fn has_project_marker(dir: &Path) -> bool {
+    if safe_local(dir).is_err() {
+        return false;
+    }
+    const MARKERS: [&str; 7] = [
+        ".git",
+        ".svn",
+        "Cargo.toml",
+        "SConstruct",
+        "CMakeLists.txt",
+        "Makefile",
+        "pyproject.toml",
+    ];
+    for p in dir.ancestors().take(16) {
+        if MARKERS.iter().any(|k| p.join(k).exists()) {
+            return true;
+        }
+    }
+    false
+}
 pub fn project(dir: &Path, stop: &AtomicBool) -> Result<String> {
     safe_local(dir)?;
     let mut lines = vec![];

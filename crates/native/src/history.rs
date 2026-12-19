@@ -155,17 +155,19 @@ pub fn change(dir: &Path, cmd: &str, action: &str) -> Result<Vec<Record>> {
     let dir = dir.to_string_lossy().to_string();
     let mut items = read(&root)?;
     let same = |r: &Record| r.dir.eq_ignore_ascii_case(&dir);
-    if action == "add" {
-        if secret(cmd)
-            || !crate::enabled("commands", true)
-            || crate::get(
-                &fs::read_to_string(crate::base().join("network.ini"))?,
-                "history",
-            ) != "1"
-        {
+    if action == "add" || action == "add_setting" || action == "add_manual" {
+        let auto_ok = action == "add_manual"
+            || (action == "add_setting" && crate::enabled("commands", true))
+            || (crate::enabled("commands", true)
+                && crate::get(
+                    &fs::read_to_string(crate::base().join("network.ini")).unwrap_or_default(),
+                    "history",
+                ) == "1");
+        if secret(cmd) || !auto_ok {
             return Ok(vec![]);
         }
-        let pin = items.iter().any(|i| same(i) && i.text == cmd && i.pin);
+        let pin = action == "add_manual"
+            || items.iter().any(|i| same(i) && i.text == cmd && i.pin);
         items.retain(|i| !same(i) || i.text != cmd);
         items.insert(
             0,

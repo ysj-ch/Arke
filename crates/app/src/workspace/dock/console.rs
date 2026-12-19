@@ -180,6 +180,7 @@ pub(super) struct Console {
     next_id: u64,
     active: usize,
     menu: &'static str,
+    close_confirm: Option<usize>,
     notice: String,
     area: Rc<Cell<(u16, u16)>>,
     cell_metrics: Rc<Cell<(f32, f32)>>,
@@ -216,6 +217,7 @@ impl Console {
             next_id: 1,
             active: 0,
             menu: "",
+            close_confirm: None,
             notice: String::new(),
             area: Rc::new(Cell::new((92, 16))),
             cell_metrics: Rc::new(Cell::new((8., 19.6))),
@@ -228,6 +230,50 @@ impl Console {
             ssh_hosts: vec![],
             baud: 115200,
         }
+    }
+
+    pub(super) fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    pub(super) fn fill_command(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(t) = self.tabs.get_mut(self.active)
+            && !t.done
+            && classify_paste(text) == PasteKind::Direct
+        {
+            if !t.send(text.as_bytes().to_vec()) {
+                self.notice = l("busy");
+            }
+            cx.notify();
+        }
+    }
+
+    fn request_close_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(t) = self.tabs.get(idx) else {
+            return;
+        };
+        if t.shell == "SSH" && !t.done {
+            self.menu = "";
+            self.close_confirm = Some(idx);
+            cx.notify();
+        } else {
+            self.close_tab_now(idx, cx);
+        }
+    }
+
+    fn close_tab_now(&mut self, idx: usize, cx: &mut Context<Self>) {
+        self.close_confirm = None;
+        if idx < self.tabs.len() {
+            self.tabs.remove(idx);
+            if self.active >= self.tabs.len() {
+                self.active = self.tabs.len().saturating_sub(1);
+            }
+        }
+        self.menu = "";
+        if self.tabs.is_empty() {
+            self.host("hide", cx);
+        }
+        cx.notify();
     }
 
     pub(super) fn sync_pty_size(&mut self) {
@@ -557,6 +603,7 @@ impl Console {
     }
 
     fn options(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        self.close_confirm = None;
         self.menu = if self.menu == id { "" } else { id };
         self.notice.clear();
         if self.menu == "serial" {
@@ -650,6 +697,17 @@ impl Console {
         if k.key == "escape" && self.paste_pending.is_some() {
             self.paste_pending = None;
             cx.notify();
+            return;
+        }
+        if k.key == "escape" && self.close_confirm.is_some() {
+            self.close_confirm = None;
+            cx.notify();
+            return;
+        }
+        if k.key == "enter"
+            && let Some(idx) = self.close_confirm
+        {
+            self.close_tab_now(idx, cx);
             return;
         }
         if k.key == "escape" && !self.menu.is_empty() {
@@ -1193,11 +1251,10 @@ impl Console {
             div()
                 .id("term-options")
                 .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(theme::s_4())
-                .px(theme::s_8())
-                .max_h(px(110.))
+                .flex_col()
+                .items_stretch()
+                .gap(px(2.))
+                .max_h(px(280.))
                 .overflow_y_scroll()
                 .children(items)
                 .into_any_element(),
@@ -1238,25 +1295,79 @@ impl Render for Console {
             .items_center()
             .gap(theme::s_4());
         for (i, t) in self.tabs.iter().enumerate() {
+            let active = self.active == i;
             let title = if t.done {
                 format!("{} · {}", t.name, l("ended"))
             } else {
                 t.name.clone()
             };
-            tabs = tabs.child(button(
-                ("session", i),
-                title,
-                self.active == i,
-                cx.listener(move |s, _, w, cx| {
-                    s.active = i;
-                    s.notice.clear();
-                    s.menu = "";
-                    s.sync_pty_size();
-                    s.focus.focus(w, cx);
-                    cx.notify()
-                }),
-            ));
+            tabs = tabs.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(2.))
+                    .pl(theme::s_8())
+                    .pr(px(4.))
+                    .h(px(24.))
+                    .rounded(theme::r_row())
+                    .bg(if active {
+                        theme::wash()
+                    } else {
+                        gpui::transparent_black().into()
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        theme::line()
+                    } else {
+                        gpui::transparent_black().into()
+                    })
+                    .hover(|d| d.bg(theme::wash()))
+                    .child(
+                        div()
+                            .id(("session", i))
+                            .cursor_pointer()
+                            .text_size(theme::fs_12())
+                            .text_color(if active {
+                                theme::text()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .child(title)
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.active = i;
+                                s.notice.clear();
+                                s.menu = "";
+                                s.close_confirm = None;
+                                s.sync_pty_size();
+                                s.focus.focus(w, cx);
+                                cx.notify()
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(("session-close", i))
+                            .cursor_pointer()
+                            .px(px(4.))
+                            .rounded(theme::r_row())
+                            .text_size(theme::fs_12())
+                            .text_color(theme::text_muted())
+                            .hover(|d| d.bg(theme::line()).text_color(theme::text()))
+                            .child("×")
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                cx.stop_propagation();
+                                s.request_close_tab(i, cx);
+                            })),
+                    ),
+            );
         }
+        // Keep '+' right beside the last session tab (CLion / Windows Terminal style).
+        tabs = tabs.child(icon(
+            "new",
+            Icon::Plus,
+            l("new"),
+            cx.listener(|s, _, _, cx| s.options("new", cx)),
+        ));
         bar = bar.child(tabs);
         if self.tabs.get(self.active).is_some_and(|t| t.done) {
             bar = bar.child(button(
@@ -1279,12 +1390,6 @@ impl Render for Console {
         }
         bar = bar
             .child(icon(
-                "new",
-                Icon::Plus,
-                l("new"),
-                cx.listener(|s, _, _, cx| s.options("new", cx)),
-            ))
-            .child(icon(
                 "more",
                 Icon::More,
                 l("layout"),
@@ -1295,14 +1400,60 @@ impl Render for Console {
                 "—",
                 false,
                 cx.listener(|s, _, _, cx| s.host("hide", cx)),
-            ))
-            .child(icon(
-                "close",
-                Icon::Close,
-                l("close"),
-                cx.listener(|s, _, _, cx| s.options("close", cx)),
             ));
         let menu = self.menu(cx);
+        let align_right = matches!(self.menu, "more" | "tasks");
+        let close_confirm_bar = self.close_confirm.and_then(|idx| {
+            let name = self.tabs.get(idx)?.name.clone();
+            Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme::s_8())
+                    .px(theme::s_12())
+                    .py(theme::s_8())
+                    .bg(theme::surface())
+                    .border_1()
+                    .border_color(theme::line())
+                    .rounded(theme::r_paper())
+                    .shadow(theme::elev_menu())
+                    .child(theme::type_dense(
+                        div().child(format!("{} · {name}", l("close_ssh_prompt"))),
+                    ))
+                    .child(button(
+                        "confirm-close-tab",
+                        l("close_confirm"),
+                        true,
+                        cx.listener(move |s, _, _, cx| s.close_tab_now(idx, cx)),
+                    ))
+                    .child(button(
+                        "cancel-close-tab",
+                        l("cancel"),
+                        false,
+                        cx.listener(|s, _, w, cx| {
+                            s.close_confirm = None;
+                            s.focus.focus(w, cx);
+                            cx.notify();
+                        }),
+                    ))
+                    .into_any_element(),
+            )
+        });
+        let popover = close_confirm_bar.or_else(|| {
+            menu.map(|m| {
+                div()
+                    .min_w(px(180.))
+                    .max_w(px(360.))
+                    .bg(theme::surface())
+                    .border_1()
+                    .border_color(theme::line())
+                    .rounded(theme::r_paper())
+                    .shadow(theme::elev_menu())
+                    .p(theme::s_4())
+                    .child(m)
+                    .into_any_element()
+            })
+        });
         let paste_bar = self.paste_pending.as_ref().map(|text| {
             let line_count = text.lines().count().max(1);
             let first = text
@@ -1465,6 +1616,7 @@ impl Render for Console {
 
         div()
             .id("native-terminal")
+            .relative()
             .track_focus(&self.focus)
             .key_context("NativeTerminal")
             .on_key_down(cx.listener(Self::key))
@@ -1474,7 +1626,6 @@ impl Render for Console {
             .bg(theme::paper())
             .text_color(theme::text())
             .child(bar)
-            .children(menu)
             .children(paste_bar)
             .child(
                 div()
@@ -1494,6 +1645,14 @@ impl Render for Console {
                     .truncate()
                     .child(status),
             ))
+            .children(popover.map(|pop| {
+                div()
+                    .absolute()
+                    .top(theme::h_ctx() + px(2.))
+                    .when(align_right, |d| d.right(theme::s_8()))
+                    .when(!align_right, |d| d.left(theme::s_8()))
+                    .child(pop)
+            }))
     }
 }
 

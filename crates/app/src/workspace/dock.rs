@@ -26,6 +26,7 @@ pub(super) struct Dock {
     right: i32,
     cwd: Option<PathBuf>,
     context_pending: std::cell::Cell<bool>,
+    pub(super) toolbox_open: bool,
     pub(super) view: Option<Entity<actions::Sheet>>,
     pub(super) sync: Option<Entity<sync::SyncPanel>>,
     origin: Option<gpui::EntityId>,
@@ -41,6 +42,12 @@ impl Workspace {
         let Some(policy) = arke_core::network_policy::active().filter(|p| p.tools) else {
             return;
         };
+        if kind == "tools" {
+            self.dock.toolbox_open = !self.dock.toolbox_open;
+            cx.notify();
+            return;
+        }
+        self.dock.toolbox_open = false;
         if kind == "toggle" && self.dock.shown {
             self.fold_terminal(w, cx);
             return;
@@ -327,12 +334,192 @@ impl Workspace {
         };
         px(raw.max(300) as f32).min((available * 0.72).max(px(300.)))
     }
+    /// Opens/shows the terminal if needed and inserts `cmd` without pressing Enter.
+    pub(super) fn send_to_terminal(&mut self, cmd: String, w: &mut Window, cx: &mut Context<Self>) {
+        let view = self.active_view().clone();
+        if self
+            .dock
+            .console
+            .as_ref()
+            .is_none_or(|c| c.read(cx).tab_count() == 0)
+        {
+            self.panel_action("terminal", &view, w, cx);
+        } else if !self.dock.shown {
+            self.place_terminal(&self.dock.mode.clone(), w, cx);
+        }
+        if let Some(c) = self.dock.console.clone() {
+            c.update(cx, |c, cx| {
+                c.fill_command(&cmd, cx);
+                c.focus.focus(w, cx);
+            });
+        }
+        cx.notify();
+    }
+    fn toolbox_menu(&self, w: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.dock.toolbox_open || self.page_shown() {
+            return None;
+        }
+        let policy = arke_core::network_policy::active().filter(|p| p.tools)?;
+        let view = self.active_view().clone();
+        let path = view.read(cx).current_path().map(std::path::Path::to_owned)?;
+        let on_remote = RemoteUrl::from_path(&path).is_some();
+        let (items, _) = view.read(cx).panel_selection();
+        let has_file = !items.is_empty() && items.iter().any(|p| p.is_file());
+        let is_split = self.tabs.get(self.active).is_some_and(super::Tab::is_split);
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut push_row = |id: &'static str, icon_kind: crate::assets::Icon, label: String, key: &'static str| {
+            let v = view.clone();
+            rows.push(
+                div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .gap(theme::s_8())
+                    .h(px(28.))
+                    .px(theme::s_8())
+                    .rounded(theme::r_row())
+                    .cursor_pointer()
+                    .hover(|d| d.bg(theme::wash()))
+                    .on_click(cx.listener(move |ws, _, w, cx| {
+                        ws.dock.toolbox_open = false;
+                        ws.panel_action(key, &v, w, cx);
+                        cx.notify();
+                    }))
+                    .child(gpui::svg().path(icon_kind.path()).size(px(14.)).text_color(theme::text_muted()))
+                    .child(theme::type_dense(div().flex_1().child(label)))
+                    .into_any_element(),
+            );
+        };
+        if !on_remote && has_file && arke_native::enabled("files", false) {
+            push_row("tb-files", crate::assets::Icon::Check, rust_i18n::t!("dock.files").into_owned(), "files");
+        }
+        if !on_remote && has_file && arke_native::enabled("preview", false) {
+            push_row("tb-preview", crate::assets::Icon::Preview, rust_i18n::t!("dock.preview").into_owned(), "preview");
+        }
+        if !on_remote
+            && arke_native::enabled("projects", false)
+            && arke_native::tools::has_project_marker(&path)
+        {
+            push_row("tb-proj", crate::assets::Icon::Workspaces, rust_i18n::t!("dock.projects").into_owned(), "projects");
+        }
+        if is_split && arke_native::enabled("sync", false) && (!on_remote || policy.remote_panel) {
+            push_row("tb-sync", crate::assets::Icon::Compare, l("dual_sync"), "sync");
+        }
+        if !on_remote && arke_native::enabled("disk", false) {
+            push_row("tb-disk", crate::assets::Icon::Drive, rust_i18n::t!("dock.disk").into_owned(), "disk");
+        }
+        if !on_remote && arke_native::enabled("commands", false) {
+            push_row("tb-cmds", crate::assets::Icon::Terminal, l("commands"), "commands");
+        }
+        if rows.is_empty() {
+            return None;
+        }
+        let _ = w;
+        Some(
+            div()
+                .absolute()
+                .top(px(46.))
+                .right(px(96.))
+                .min_w(px(210.))
+                .bg(theme::surface())
+                .border_1()
+                .border_color(theme::line())
+                .rounded(theme::r_paper())
+                .shadow(theme::elev_menu())
+                .p(theme::s_4())
+                .flex()
+                .flex_col()
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+    fn status_tool_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let policy = arke_core::network_policy::active().filter(|p| p.tools)?;
+        let count = self
+            .dock
+            .console
+            .as_ref()
+            .map_or(0, |c| c.read(cx).tab_count());
+        let label = if count > 0 {
+            format!("{} · {count}", l("term_bar"))
+        } else {
+            l("term_bar")
+        };
+        let active = self.dock.shown;
+        let usage = if policy.resources {
+            arke_native::tools::usage()
+        } else {
+            String::new()
+        };
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(px(26.))
+                .w_full()
+                .px(theme::s_8())
+                .gap(theme::s_8())
+                .bg(theme::surface())
+                .border_t_1()
+                .border_color(theme::line())
+                .child(
+                    div()
+                        .id("bottom-term-toggle")
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .h(px(20.))
+                        .px(theme::s_8())
+                        .rounded(theme::r_row())
+                        .cursor_pointer()
+                        .bg(if active {
+                            theme::wash()
+                        } else {
+                            gpui::transparent_black().into()
+                        })
+                        .hover(|d| d.bg(theme::wash()))
+                        .on_click(cx.listener(|ws, _, w, cx| {
+                            let v = ws.active_view().clone();
+                            ws.panel_action("toggle", &v, w, cx);
+                        }))
+                        .child(
+                            gpui::svg()
+                                .path(crate::assets::Icon::Terminal.path())
+                                .size(px(12.))
+                                .text_color(if active {
+                                    theme::signal()
+                                } else {
+                                    theme::text_muted()
+                                }),
+                        )
+                        .child(theme::type_caption(
+                            div()
+                                .text_color(if active {
+                                    theme::text()
+                                } else {
+                                    theme::text_muted()
+                                })
+                                .child(label),
+                        )),
+                )
+                .child(div().flex_1())
+                .when(!usage.is_empty(), |d| {
+                    d.child(theme::type_caption(
+                        div().text_color(theme::text_subtle()).child(usage),
+                    ))
+                })
+                .into_any_element(),
+        )
+    }
     pub(super) fn panel_wrap(
         &self,
         content: AnyElement,
         w: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let toolbox = self.toolbox_menu(w, cx);
+        let bottom_bar = self.status_tool_bar(cx);
         let content = if let Some(sync_panel) = self.dock.sync.clone().filter(|_| !self.page_shown())
         {
             let h = px(290.).min((w.viewport_size().height * 0.45).max(px(180.)));
@@ -365,98 +552,111 @@ impl Workspace {
         } else {
             content
         };
-        let Some(c) = self
+        let main = if let Some(c) = self
             .dock
             .console
             .clone()
             .filter(|_| self.dock.shown && self.dock.mode != "float" && !self.page_shown())
-        else {
-            return content;
-        };
-        let side = self.dock.mode == "right";
-        let raw_bottom = if self.dock.bottom > 0 {
-            self.dock.bottom
+        {
+            let side = self.dock.mode == "right";
+            let raw_bottom = if self.dock.bottom > 0 {
+                self.dock.bottom
+            } else {
+                c.read(cx).layout.bottom
+            };
+            let height = px(raw_bottom.max(180) as f32)
+                .min((w.viewport_size().height * 0.75).max(px(180.)));
+            let (hit, line, cursor, reset_val) = if side {
+                (
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(-4.))
+                        .w(px(8.)),
+                    div().h_full().w(px(2.)).mx_auto(),
+                    CursorStyle::ResizeColumn,
+                    DEFAULT_RIGHT,
+                )
+            } else {
+                (
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top(px(-4.))
+                        .h(px(8.)),
+                    div().w_full().h(px(2.)).my_auto(),
+                    CursorStyle::ResizeRow,
+                    DEFAULT_BOTTOM,
+                )
+            };
+            let handle = Splitter::new("dock-edge", cursor)
+                .dragging(self.dividers.dock)
+                .on_start(cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    this.dividers.dock = true;
+                    this.dividers.dock_from = if side {
+                        (f32::from(e.position.x), this.dock.right.max(DEFAULT_RIGHT.min(300)))
+                    } else {
+                        (f32::from(e.position.y), this.dock.bottom.max(180))
+                    };
+                    cx.notify();
+                }))
+                .on_double_click(cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                    let mode = if side { "right" } else { "bottom" };
+                    this.set_dock_size(mode, reset_val, true, cx);
+                }))
+                .on_drag(cx.listener(|this, e: &MouseMoveEvent, w, cx| {
+                    this.drag_dock_edge(e.position, w, cx);
+                }))
+                .on_end(cx.listener(|this, _: &DragEnd, _, cx| this.finish_dock_drag(cx)))
+                .render(hit, line);
+            let mut pane = div()
+                .relative()
+                .flex_none()
+                .min_w_0()
+                .min_h_0()
+                .bg(theme::paper())
+                .border_color(theme::line())
+                .child(div().size_full().overflow_hidden().child(c))
+                .child(handle);
+            pane = if side {
+                pane.border_l_1().h_full().w(self.panel_width())
+            } else {
+                pane.border_t_1().h(height).w_full()
+            };
+            div()
+                .flex()
+                .when(!side, |d| d.flex_col())
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(content),
+                )
+                .child(pane)
+                .into_any_element()
         } else {
-            c.read(cx).layout.bottom
-        };
-        let height = px(raw_bottom.max(180) as f32)
-            .min((w.viewport_size().height * 0.75).max(px(180.)));
-        let (hit, line, cursor, reset_val) = if side {
-            (
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(px(-4.))
-                    .w(px(8.)),
-                div().h_full().w(px(2.)).mx_auto(),
-                CursorStyle::ResizeColumn,
-                DEFAULT_RIGHT,
-            )
-        } else {
-            (
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(px(-4.))
-                    .h(px(8.)),
-                div().w_full().h(px(2.)).my_auto(),
-                CursorStyle::ResizeRow,
-                DEFAULT_BOTTOM,
-            )
-        };
-        let handle = Splitter::new("dock-edge", cursor)
-            .dragging(self.dividers.dock)
-            .on_start(cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                this.dividers.dock = true;
-                this.dividers.dock_from = if side {
-                    (f32::from(e.position.x), this.dock.right.max(DEFAULT_RIGHT.min(300)))
-                } else {
-                    (f32::from(e.position.y), this.dock.bottom.max(180))
-                };
-                cx.notify();
-            }))
-            .on_double_click(cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                let mode = if side { "right" } else { "bottom" };
-                this.set_dock_size(mode, reset_val, true, cx);
-            }))
-            .on_drag(cx.listener(|this, e: &MouseMoveEvent, w, cx| {
-                this.drag_dock_edge(e.position, w, cx);
-            }))
-            .on_end(cx.listener(|this, _: &DragEnd, _, cx| this.finish_dock_drag(cx)))
-            .render(hit, line);
-        let mut pane = div()
-            .relative()
-            .flex_none()
-            .min_w_0()
-            .min_h_0()
-            .bg(theme::paper())
-            .border_color(theme::line())
-            .child(div().size_full().overflow_hidden().child(c))
-            .child(handle);
-        pane = if side {
-            pane.border_l_1().h_full().w(self.panel_width())
-        } else {
-            pane.border_t_1().h(height).w_full()
+            content
         };
         div()
+            .relative()
             .flex()
-            .when(!side, |d| d.flex_col())
+            .flex_col()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .h_full()
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .child(content),
-            )
-            .child(pane)
+            .child(div().flex().flex_1().min_w_0().min_h_0().child(main))
+            .children(bottom_bar)
+            .children(toolbox)
             .into_any_element()
     }
 }

@@ -302,6 +302,10 @@ impl Explorer {
         };
         let shell = Arc::clone(&self.services.shell);
         let tx = self.events_tx.clone();
+        let record_cmds = crate::settings::SettingsStore::global(cx)
+            .read(cx)
+            .settings
+            .record_folder_commands;
         spawn_thread("open-namespace", move || {
             if shell.is_namespace_path(&typed) {
                 hand_to_explorer(shell.as_ref(), &typed, &tx);
@@ -318,7 +322,7 @@ impl Explorer {
                 )
                 .into_owned())));
             } else {
-                super::toolbox::record(&dir, &typed);
+                super::toolbox::record(&dir, &typed, record_cmds);
             }
         });
         cx.notify();
@@ -330,6 +334,10 @@ impl Explorer {
         };
         let shell = Arc::clone(&self.services.shell);
         let tx = self.events_tx.clone();
+        let record_cmds = crate::settings::SettingsStore::global(cx)
+            .read(cx)
+            .settings
+            .record_folder_commands;
         spawn_thread("run-command", move || {
             if let Err(e) = shell.run_in(&command, &dir) {
                 let program = command
@@ -344,7 +352,7 @@ impl Explorer {
                 )
                 .into_owned())));
             } else {
-                super::toolbox::record(&dir, &command);
+                super::toolbox::record(&dir, &command, record_cmds);
             }
         });
         cx.notify();

@@ -354,6 +354,23 @@ pub(super) fn remember_commands(p: &Page<'_>, _: &mut Context<SettingsPanel>) ->
     )
 }
 
+pub(super) fn record_folder_commands(
+    p: &Page<'_>,
+    _: &mut Context<SettingsPanel>,
+) -> AnyElement {
+    sub_row_with(
+        t!("native.record_cmds"),
+        Some(t!("native.record_cmds_desc")),
+        switch(
+            "record-folder-commands",
+            p.s.record_folder_commands,
+            |st| {
+                st.record_folder_commands = !st.record_folder_commands;
+            },
+        ),
+    )
+}
+
 /// Rows of one group drawn as one, with the group's hairlines between them.
 fn lines(rows: Vec<AnyElement>) -> AnyElement {
     div()

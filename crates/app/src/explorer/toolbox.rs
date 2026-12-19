@@ -4,11 +4,13 @@ use super::{AppEvent, Explorer};
 use gpui::{Context, Window};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-pub(super) fn record(dir: &Path, line: &str) {
-    if arke_core::network_policy::active().is_some_and(|p| p.command_history)
-        && !arke_core::remote::is_remote(dir)
-    {
-        let _ = arke_native::history::change(dir, line, "add");
+pub(super) fn record(dir: &Path, line: &str, setting_enabled: bool) {
+    if !arke_core::remote::is_remote(dir) {
+        if setting_enabled {
+            let _ = arke_native::history::change(dir, line, "add_setting");
+        } else if arke_core::network_policy::active().is_some_and(|p| p.command_history) {
+            let _ = arke_native::history::change(dir, line, "add");
+        }
     }
 }
 impl Explorer {
